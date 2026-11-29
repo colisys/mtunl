@@ -43,6 +43,13 @@ public final class TunnelSupervisor: @unchecked Sendable {
 
     final class Entry {
         var config: TunnelConfig
+        var outage = false
+        var notify: (UUID, TunnelEvent) -> Void = { _, _ in }
+        func running() {
+            state = .running
+            if outage { notify(config.id, .recovered) }
+            outage = false
+        }
         var process: Process?
         var errorPipe: Pipe?
         var generation = 0
@@ -75,6 +82,7 @@ public final class TunnelSupervisor: @unchecked Sendable {
     let queue = DispatchQueue(label: "mtunl.supervisor")
     var entries: [UUID: Entry] = [:]
     var order: [UUID] = []
+    let notify: (UUID, TunnelEvent) -> Void
     let resolver: CommandResolver?
     let bridgePath: String
     let backoff: Backoff
@@ -86,8 +94,10 @@ public final class TunnelSupervisor: @unchecked Sendable {
         stableAfter: TimeInterval = 2,
         portInUse: @escaping @Sendable (String, Int) -> Bool = { PortProbe.isInUse(address: $0, port: $1) },
         bridgePath: String = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("mtunl-ssh-bridge").path,
+        notify: @escaping (UUID, TunnelEvent) -> Void = { _, _ in },
         resolver: CommandResolver? = nil
     ) {
+        self.notify = notify
         self.backoff = backoff
         self.stableAfter = stableAfter
         self.portInUse = portInUse
@@ -121,7 +131,9 @@ public final class TunnelSupervisor: @unchecked Sendable {
                     entry.config = config
                     if entry.desired { restartLocked(entry) }
                 } else {
-                    entries[config.id] = Entry(config: config)
+                    let entry = Entry(config: config)
+                    entry.notify = notify
+                    entries[config.id] = entry
                 }
             }
             order = configs.map(\.id)

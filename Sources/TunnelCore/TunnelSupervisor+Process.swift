@@ -18,6 +18,7 @@ extension TunnelSupervisor {
     }
 
     func stopLocked(_ entry: Entry) {
+        entry.outage = false
         entry.desired = false
         entry.oneTimePassword = nil
         entry.passwordRequestID = nil
@@ -191,7 +192,7 @@ extension TunnelSupervisor {
             // Relay/test commands have no SSH authentication events.
             entry.runningTimer = makeTimer(after: stableAfter) { [weak entry] in
                 guard let entry, entry.generation == generation, entry.process != nil, !entry.stopping else { return }
-                entry.state = .running
+                entry.running()
             }
         }
     }
@@ -203,7 +204,7 @@ extension TunnelSupervisor {
                 let line = String(decoding: entry.eventBuffer.prefix(upTo: newline), as: UTF8.self)
                 entry.eventBuffer.removeSubrange(...newline)
                 if line == "MTUNL_AUTHENTICATED", entry.process != nil, !entry.stopping, entry.desired {
-                    entry.state = .running
+                    entry.running()
                 }
                 if line.hasPrefix("MTUNL_TARGET "), let target = SSHTarget(event: line) {
                     entry.sshTarget = target
@@ -248,6 +249,10 @@ extension TunnelSupervisor {
         let uptime = entry.startedAt.map { Date().timeIntervalSince($0) } ?? 0
         cancelTimers(entry)
         Self.finishStderr(entry)
+        if entry.desired, !entry.stopping, entry.state == .running, !entry.outage {
+            entry.outage = true
+            entry.notify(entry.config.id, .disconnected)
+        }
         entry.errorPipe = nil
         entry.process = nil
         entry.stopping = false

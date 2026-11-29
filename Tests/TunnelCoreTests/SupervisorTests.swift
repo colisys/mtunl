@@ -48,6 +48,24 @@ final class SupervisorTests: XCTestCase {
         sup.shutdown()
     }
 
+    func testUnexpectedExitRecoversOnceAndStopIsSilent() throws {
+        var events: [TunnelEvent] = []
+        let sup = TunnelSupervisor(backoff: Backoff(base: 0.02, cap: 0.02), stableAfter: 0.02,
+                                   portInUse: { _, _ in false }, notify: { _, event in events.append(event) }) { _ in
+            ToolCommand(executable: "/bin/sleep", arguments: ["30"])
+        }
+        defer { sup.shutdown() }
+        let item = config("a")
+        sup.apply([item])
+        sup.start(item.id)
+        XCTAssertTrue(wait { sup.statuses().first?.state == .running })
+        let pid = try XCTUnwrap(sup.statuses().first?.pid)
+        XCTAssertEqual(kill(pid, SIGTERM), 0)
+        XCTAssertTrue(wait { sup.queue.sync { events.contains(.recovered) } })
+        sup.shutdown()
+        XCTAssertEqual(sup.queue.sync { events }, [.disconnected, .recovered])
+    }
+
     func testPortConflictWaitsWithoutLaunching() {
         let sup = supervisor(executable: "/bin/sleep", arguments: ["30"], portInUse: { _, _ in true })
         let item = config("a")

@@ -6,9 +6,13 @@ struct TunnelMenuView: View {
     @ObservedObject var model: TunnelModel
     @State private var editing: TunnelConfig?
 
+    @State private var showingNotifications = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let config = editing {
+            if showingNotifications {
+                NotificationEditor { showingNotifications = false }
+            } else if let config = editing {
                 TunnelEditor(
                     initial: config,
                     isNew: !model.configs.contains(where: { $0.id == config.id }),
@@ -53,6 +57,8 @@ struct TunnelMenuView: View {
                 .help("新建隧道")
                 .accessibilityLabel("新建隧道")
             }
+            Button("通知设置…") { showingNotifications = true }
+                .controlSize(.small).font(.caption)
             MihomoPanel(model: model)
 
             if model.configs.isEmpty {
@@ -182,4 +188,144 @@ private struct TunnelRow: View {
             }
         }
     }
+}
+
+private struct NotificationEditor: View {
+    let close: () -> Void
+    @State private var bark = ""
+    @State private var deviceKey = ""
+    @State private var sound = ""
+    @State private var group = ""
+    @State private var level = ""
+    @State private var aesKey = ""
+    @State private var aesIV = ""
+    @State private var bits = 128
+    @State private var mode = TunnelNotifications.Mode.CBC
+    @State private var aesEnabled = false
+    @State private var ntfy = ""
+    @State private var token = ""
+    @State private var error: String?
+    @State private var readable = false
+    @State private var saving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("通知设置").font(.subheadline.bold())
+            Text("断线与恢复时通知。留空关闭服务。")
+                .font(.caption).foregroundStyle(.secondary)
+            TabView {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        field("服务器 / 推送地址（HTTPS）", text: $bark, secure: false)
+                        field("设备 Key（地址已含 Key 时留空）", text: $deviceKey)
+                        TextField("铃声（可选）", text: $sound)
+                        TextField("分组（可选）", text: $group)
+                        Picker("提醒级别", selection: $level) {
+                            Text("使用 Bark 默认值").tag("")
+                            ForEach(["active", "timeSensitive", "passive", "critical"], id: \.self) { Text($0).tag($0) }
+                        }
+                        Toggle("AES 加密", isOn: $aesEnabled)
+                        if aesEnabled {
+                            HStack {
+                                Picker("AES", selection: $bits) {
+                                    ForEach([128, 192, 256], id: \.self) { Text(String($0)).tag($0) }
+                                }
+                                Picker("模式", selection: $mode) {
+                                    ForEach(TunnelNotifications.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                                }
+                            }
+                            Text("填充：\(mode.padding)").foregroundStyle(.secondary)
+                            field("密钥（\(bits / 8) 字节）", text: $aesKey)
+                            if mode == .CBC { field("IV（留空随机，或填 16 字节）", text: $aesIV) }
+                        }
+                    }
+                    .padding(4)
+                }
+                .padding(8)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                .tabItem { Text("Bark") }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    field("ntfy 主题地址", text: $ntfy, secure: false)
+                    field("ntfy 令牌（可选）", text: $token)
+                }
+                .padding(8)
+                .frame(maxHeight: .infinity, alignment: .topLeading)
+                .tabItem { Text("ntfy") }
+            }
+            .frame(height: 278)
+            .disabled(!readable || saving)
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("取消", action: close).keyboardShortcut(.cancelAction).disabled(saving)
+                Button(saving ? "正在测试…" : "测试并保存", action: save)
+                    .disabled(!readable || saving).keyboardShortcut(.defaultAction)
+            }
+        }
+        .controlSize(.small)
+        .font(.caption)
+        .onAppear {
+            do {
+                let settings = try TunnelNotifications.read()
+                bark = settings?.barkURL ?? ""
+                deviceKey = settings?.deviceKey ?? ""
+                sound = settings?.sound ?? ""
+                group = settings?.group ?? ""
+                level = settings?.level ?? ""
+                aesKey = settings?.aesKey ?? ""
+                aesIV = settings?.aesIV ?? ""
+                bits = settings?.aesBits ?? (settings?.aesKey.map { $0.utf8.count * 8 } ?? 128)
+                mode = settings?.aesMode ?? .CBC
+                aesEnabled = settings?.aesEnabled ?? false
+                ntfy = settings?.ntfyURL ?? ""
+                token = settings?.ntfyToken ?? ""
+                readable = true
+            } catch { self.error = "无法读取 notifications.json。请检查文件格式、所有者及权限（600）后重新打开。" }
+        }
+    }
+
+    @MainActor
+    private func save() {
+        guard readable, !saving else { return }
+        saving = true
+        error = nil
+        var settings = TunnelNotifications.Settings(barkURL: bark.isEmpty ? nil : bark,
+            ntfyURL: ntfy.isEmpty ? nil : ntfy, ntfyToken: ntfy.isEmpty || token.isEmpty ? nil : token)
+        settings.deviceKey = bark.isEmpty || deviceKey.isEmpty ? nil : deviceKey
+        settings.sound = sound.isEmpty ? nil : sound
+        settings.group = group.isEmpty ? nil : group
+        settings.level = level.isEmpty ? nil : level
+        settings.aesBits = bits
+        settings.aesMode = mode
+        settings.aesKey = aesKey.isEmpty ? nil : aesKey
+        settings.aesIV = aesIV.isEmpty ? nil : aesIV
+        settings.aesEnabled = aesEnabled
+        Task {
+            defer { saving = false }
+            do {
+                try await TunnelNotifications.testAndSave(settings)
+                close()
+            } catch {
+                self.error = "保存失败：" + error.localizedDescription
+            }
+        }
+    }
+
+    private func field(_ label: String, text: Binding<String>, secure: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).accessibilityHidden(true)
+            Group {
+                if secure { SecureField("", text: text) } else { TextField("", text: text) }
+            }
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel(label)
+        }
+    }
+
 }

@@ -97,3 +97,23 @@ MTunl（包括 `MTunl`、`mtunlctl`、`mtunl-helper` 及 `TunnelCore`）采用 *
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test -j 2
 python3 scripts/test-ssh-bridge.py
 ```
+
+## Bark / ntfy 隧道通知（可选）
+
+在菜单栏打开 **通知设置…**，填写 Bark 设备地址或 ntfy 主题地址，然后保存。清空服务地址（及对应令牌）即可关闭该服务。保存前会向所有已启用的服务发送测试通知；失败时保留原配置。地址可见，密钥和令牌隐藏，但配置文件是明文，仅限当前用户读写。也可以手动配置：
+
+用户守护进程在每次通知事件时读取 `~/Library/Application Support/MTunl/notifications.json`，不依赖 launchd 的环境变量。先以当前用户、`umask 077` 创建该文件，并确认权限为 `600`。示例（可只保留一个服务；ntfy 令牌可省略）：
+
+```json
+{
+  "barkURL": "https://bark.example.invalid/YOUR_DEVICE_KEY",
+  "ntfyURL": "https://ntfy.example.invalid/YOUR_PRIVATE_TOPIC",
+  "ntfyToken": "YOUR_TOKEN"
+}
+```
+
+只支持 HTTPS，不跟随重定向。不要共享或提交此文件。修改或删除文件对下一次事件生效，无需重启隧道（旧版守护进程需先升级）；没有文件时不发送通知。已运行的隧道意外退出时发送一次断线通知，重试期间不重复；重新进入运行状态时发送一次恢复通知。首次启动失败、手动停止或主动重启不会触发断线通知。消息只包含隧道 UUID 和事件，不包含主机或进程日志。通知异步尽力发送，不重试投递。
+
+**Bark 设置：** 已有的完整设备地址无需修改，设备 Key 留空即可。也可以填写服务器地址（如 `https://api.day.app`）或完整的 `/push` 地址，并单独填写设备 Key。后一种方式通过 JSON 请求体的 `device_key` 指定设备。停用时清空地址和设备 Key。铃声名称、分组和提醒级别均可留空，使用 Bark 默认行为。
+
+如需加密，请先在 Bark App 的「推送加密」中选择 AES-128、192 或 256，并在 MTunl 中选择相同的位数和模式（CBC、ECB 或 GCM） 并填写相同的原始密钥（UTF-8 编码后为 16、24 或 32 字节，不是十六进制）。CBC、ECB 使用 PKCS#7；GCM 不填充，每次生成新的 12 字节 IV，密文后附 16 字节认证标签。ECB 不使用 IV。CBC 的 IV 建议留空，每次随机生成并随密文发送；也可填写固定的 16 字节 IV。标题、正文、铃声、分组和级别一起加密，设备 Key 仍供服务器路由。加密失败不会退回明文。参见 Bark 官方[使用教程](https://bark.day.app/#/tutorial)、[请求参数](https://bark.day.app/#/params)和[推送加密示例](https://bark.day.app/#/encryption)。
