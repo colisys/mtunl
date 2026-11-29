@@ -15,6 +15,8 @@ struct TunnelEditor: View {
     @State private var user: String
     @State private var identity: String
     @State private var jump: String
+    @State private var p2pVirtualIP: String
+    @State private var p2pMasterIP: String
     @State private var error: String?
 
     init(initial: TunnelConfig, isNew: Bool, save: @escaping (TunnelConfig) -> Void, cancel: @escaping () -> Void) {
@@ -28,6 +30,8 @@ struct TunnelEditor: View {
         _user = State(initialValue: initial.user ?? "")
         _identity = State(initialValue: initial.identityFile ?? "")
         _jump = State(initialValue: initial.jumpHost ?? "")
+        _p2pVirtualIP = State(initialValue: initial.p2pVirtualIP)
+        _p2pMasterIP = State(initialValue: initial.p2pMasterIP ?? "")
     }
 
     private var listenLabel: String {
@@ -36,6 +40,7 @@ struct TunnelEditor: View {
         case .local: return "本地监听（远程 → 本地）"
         case .dynamic: return "本地 SOCKS 监听（本地 → 远程）"
         case .relay: return "本地监听（本地 → 目标）"
+        case .p2p: return "本地 P2P 桥接端口"
         }
     }
 
@@ -45,6 +50,7 @@ struct TunnelEditor: View {
         case .local: return "远程目标主机"
         case .relay: return "目标主机"
         case .dynamic: return "目标主机"
+        case .p2p: return "服务器中继端口"
         }
     }
 
@@ -100,11 +106,38 @@ struct TunnelEditor: View {
                     .textFieldStyle(.roundedBorder).controlSize(.small)
             }
 
+            if config.kind == .p2p {
+                Picker("角色", selection: $config.p2pRole) {
+                    ForEach(P2PRole.allCases, id: \.self) { role in
+                        Text(role.rawValue).tag(role)
+                    }
+                }
+                .controlSize(.small)
+                .pickerStyle(.segmented)
+                HStack(spacing: 6) {
+                    TextField("我的虚拟 IP", text: $p2pVirtualIP)
+                        .textFieldStyle(.roundedBorder)
+                    if config.p2pRole == .peer {
+                        TextField("房主 IP", text: $p2pMasterIP)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+                .controlSize(.small)
+                Text("服务器只作为 SSH 中继，不安装任何 MTunl 服务端软件。房主选择房主角色；加入者填写房主的 10.0.0.0/8 地址。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 6) {
                 TextField("\(listenLabel)地址", text: $config.bindAddress).textFieldStyle(.roundedBorder)
                 TextField("端口", text: $listenPort).textFieldStyle(.roundedBorder).frame(width: 64)
             }
             .controlSize(.small)
+
+            if config.kind == .p2p {
+                TextField("服务器中继端口", text: $targetPort)
+                    .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 128)
+            }
 
             if config.kind.needsTarget {
                 HStack(spacing: 6) {
@@ -154,7 +187,18 @@ struct TunnelEditor: View {
         var result = config
         result.name = config.name.trimmingCharacters(in: .whitespaces)
         result.listenPort = port(listenPort)
-        result.targetPort = config.kind.needsTarget ? port(targetPort) : 0
+        result.targetPort = config.kind.needsTarget || config.kind == .p2p ? port(targetPort) : 0
+        if config.kind == .p2p {
+            result.bindAddress = TunnelConfig.loopback
+            result.targetHost = TunnelConfig.loopback
+            result.p2pVirtualIP = p2pVirtualIP.trimmingCharacters(in: .whitespaces)
+            if config.p2pRole == .master {
+                result.p2pMasterIP = result.p2pVirtualIP
+            } else {
+                let master = p2pMasterIP.trimmingCharacters(in: .whitespaces)
+                result.p2pMasterIP = master.isEmpty ? nil : master
+            }
+        }
         if !config.kind.needsTarget { result.targetHost = "" }
         let trimmedPort = sshPort.trimmingCharacters(in: .whitespaces)
         result.sshPort = trimmedPort.isEmpty ? nil : Int(trimmedPort) ?? 0

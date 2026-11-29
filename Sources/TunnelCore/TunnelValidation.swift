@@ -26,6 +26,15 @@ extension TunnelConfig {
 
     private static func validPort(_ port: Int) -> Bool { (1...65535).contains(port) }
 
+    private static func isP2PAddress(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { Int($0) }
+        guard octets.count == 4 else { return false }
+        guard octets.allSatisfy({ (0...255).contains($0) }), octets[0] == 10 else { return false }
+        return octets != [10, 0, 0, 0] && octets != [10, 255, 255, 255]
+    }
+
     public func validate() throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, name.count <= 64,
@@ -38,6 +47,35 @@ extension TunnelConfig {
         }
         if kind == .relay, bindAddress.contains(":") {
             throw TunnelValidationError("socat 中继暂不支持 IPv6 地址")
+        }
+        if kind == .p2p {
+            guard ["127.0.0.1", "localhost", "::1"].contains(bindAddress.lowercased()) else {
+                throw TunnelValidationError("P2P 本地桥接地址必须是回环地址")
+            }
+            guard Self.validPort(targetPort) else {
+                throw TunnelValidationError("服务器中继端口必须在 1–65535 之间")
+            }
+            guard Self.isP2PAddress(p2pVirtualIP) else {
+                throw TunnelValidationError("虚拟 IP 必须在 10.0.0.0/8 内")
+            }
+            if p2pRole == .master {
+                if let master = p2pMasterIP, !master.isEmpty {
+                    guard Self.isP2PAddress(master) else {
+                        throw TunnelValidationError("房主 IP 必须在 10.0.0.0/8 内")
+                    }
+                    guard master == p2pVirtualIP else {
+                        throw TunnelValidationError("房主模式的虚拟 IP 和房主 IP 必须一致")
+                    }
+                }
+            } else {
+                guard let master = p2pMasterIP, !master.isEmpty, Self.isP2PAddress(master) else {
+                    throw TunnelValidationError("加入者必须填写房主 IP（10.0.0.0/8）")
+                }
+                if master == p2pVirtualIP {
+                    throw TunnelValidationError("加入者的虚拟 IP不能与房主 IP 相同")
+                }
+            }
+            guard kind.usesSSH else { return }
         }
         if kind.needsTarget {
             guard Self.isPlain(targetHost, allowed: Self.hostCharacters) else {

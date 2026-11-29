@@ -67,6 +67,11 @@ public final class TunnelSupervisor: @unchecked Sendable {
         var retryTimer: DispatchSourceTimer?
         var runningTimer: DispatchSourceTimer?
         var oneTimePassword: String? // temporary password for this session only
+        var p2pPreSharedKey: String? // temporary P2P pre-shared key only
+        var p2pProcess: Process?
+        var p2pGeneration = 0
+        var sshReady = false
+        var p2pReady = false
         var sshTarget: SSHTarget? // identity the bridge last saw; binds any password to that target
         var passwordRequestID: UUID?
         var hostKeyRequest: HostKeyChallenge?
@@ -85,6 +90,7 @@ public final class TunnelSupervisor: @unchecked Sendable {
     let notify: (UUID, TunnelEvent) -> Void
     let resolver: CommandResolver?
     let bridgePath: String
+    let p2pBridgePath: String
     let backoff: Backoff
     let portInUse: @Sendable (String, Int) -> Bool
     let stableAfter: TimeInterval
@@ -94,6 +100,7 @@ public final class TunnelSupervisor: @unchecked Sendable {
         stableAfter: TimeInterval = 2,
         portInUse: @escaping @Sendable (String, Int) -> Bool = { PortProbe.isInUse(address: $0, port: $1) },
         bridgePath: String = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("mtunl-ssh-bridge").path,
+        p2pBridgePath: String = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("mtunl-p2p-bridge").path,
         notify: @escaping (UUID, TunnelEvent) -> Void = { _, _ in },
         resolver: CommandResolver? = nil
     ) {
@@ -103,6 +110,7 @@ public final class TunnelSupervisor: @unchecked Sendable {
         self.portInUse = portInUse
         self.resolver = resolver
         self.bridgePath = bridgePath
+        self.p2pBridgePath = p2pBridgePath
     }
 
     // MARK: Public API
@@ -123,6 +131,9 @@ public final class TunnelSupervisor: @unchecked Sendable {
                     guard entry.config != config else { continue }
                     // Never carry a credential across destination/config changes.
                     entry.oneTimePassword = nil
+                    entry.p2pPreSharedKey = nil
+                    entry.sshReady = false
+                    entry.p2pReady = false
                     entry.passwordRequestID = nil
                     entry.sshTarget = nil
                     entry.hostKeyRequest = nil
@@ -153,6 +164,32 @@ public final class TunnelSupervisor: @unchecked Sendable {
             }
         }
     }
+
+    public func start(_ id: UUID, p2pPreSharedKey: String) {
+        queue.sync {
+            if let entry = entries[id], !entry.desired {
+                let bytes = Array(p2pPreSharedKey.utf8)
+                guard !bytes.isEmpty, bytes.count <= 1023,
+                      bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+                    entry.state = .failed
+                    entry.message = "P2P 预共享密钥必须为 1–1023 字节且不能含控制字符"
+                    return
+                }
+                entry.p2pPreSharedKey = p2pPreSharedKey
+                startLocked(entry)
+            }
+        }
+    }
+
+    public func supplyP2PKey(_ id: UUID, password: String?) -> Bool {
+        queue.sync {
+            guard let entry = entries[id], let password, !password.isEmpty else { return false }
+            entry.p2pPreSharedKey = password
+            startLocked(entry)
+            return true
+        }
+    }
+
     /// Reject stale UI responses after stop, deletion, configuration edits or another start.
     public func supplyPassword(_ id: UUID, requestID: UUID?, password: String?) -> Bool {
         queue.sync {

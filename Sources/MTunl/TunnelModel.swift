@@ -19,6 +19,8 @@ final class TunnelModel: ObservableObject {
     private let client = ControlClient()
     private var pollTask: Task<Void, Never>?
     private var launching = false
+    /// P2P pre-shared keys exist only in this app process memory.
+    private var p2pKeys: [UUID: String] = [:]
     /// Keeps SFTP browser windows alive for the lifetime of the app.
     private var sftpWindows: [UUID: NSWindow] = [:]
     private static let statusPollInterval: UInt64 = 500_000_000
@@ -169,7 +171,9 @@ final class TunnelModel: ObservableObject {
         guard statuses[status.id]?.passwordRequestID == token else { return }
         if response == .alertFirstButtonReturn && !password.isEmpty {
             if saveCheckbox.state == .on, let config = config(for: status.id) {
-                MTunlKeychain.savePassword(password, for: config)
+                if !MTunlKeychain.savePassword(password, for: config) {
+                    errorMessage = "无法保存 SSH 登录密码到钥匙串；本次连接仍会继续。"
+                }
             }
             send("startSession", target: status.id.uuidString, oneTimePassword: password, passwordRequestID: token)
         } else {
@@ -190,16 +194,50 @@ final class TunnelModel: ObservableObject {
     }
 
     func toggle(_ config: TunnelConfig, oneTimePassword: String? = nil) {
-        send(isActive(config) ? "stop" : "start", target: config.id.uuidString, oneTimePassword: oneTimePassword)
+        if config.kind == .p2p, !isActive(config) {
+            if let key = p2pKeys[config.id] {
+                send("start", target: config.id.uuidString, p2pPreSharedKey: key)
+            } else if let key = promptP2PKey(for: config) {
+                p2pKeys[config.id] = key
+                send("start", target: config.id.uuidString, p2pPreSharedKey: key)
+            }
+        } else {
+            if config.kind == .p2p, isActive(config) { p2pKeys[config.id] = nil }
+            send(isActive(config) ? "stop" : "start", target: config.id.uuidString, oneTimePassword: oneTimePassword)
+        }
+    }
+
+    private func promptP2PKey(for config: TunnelConfig) -> String? {
+        let alert = NSAlert()
+        alert.messageText = "建立 SSH P2P 房间"
+        alert.informativeText = "请输入房间的预共享密钥。密钥不会写入配置文件或进程参数，只保存在当前进程内存中。"
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.placeholderString = "预共享密钥"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "连接")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let key = field.stringValue
+        field.stringValue = ""
+        let bytes = Array(key.utf8)
+        guard !bytes.isEmpty, bytes.count <= 1023,
+              bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+            errorMessage = "P2P 预共享密钥必须为 1–1023 字节且不能含控制字符"
+            return nil
+        }
+        return key
     }
 
     func send(_ command: String, target: String? = nil, oneTimePassword: String? = nil,
-              passwordRequestID: UUID? = nil, hostKeyRequestID: UUID? = nil) {
+              passwordRequestID: UUID? = nil, hostKeyRequestID: UUID? = nil,
+              p2pPreSharedKey: String? = nil) {
         let client = self.client
         Task {
             let result = await Task.detached {
                 Result { try client.send(ControlRequest(command: command, target: target, oneTimePassword: oneTimePassword,
-                                                        passwordRequestID: passwordRequestID, hostKeyRequestID: hostKeyRequestID)) }
+                                                        passwordRequestID: passwordRequestID, hostKeyRequestID: hostKeyRequestID,
+                                                        p2pPreSharedKey: p2pPreSharedKey)) }
             }.value
             switch result {
             case .success(let response):
@@ -238,6 +276,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func delete(_ config: TunnelConfig) {
+        p2pKeys[config.id] = nil
         save(configs.filter { $0.id != config.id })
     }
 

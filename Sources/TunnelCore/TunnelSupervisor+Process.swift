@@ -21,6 +21,9 @@ extension TunnelSupervisor {
         entry.outage = false
         entry.desired = false
         entry.oneTimePassword = nil
+        entry.p2pPreSharedKey = nil
+        entry.sshReady = false
+        entry.p2pReady = false
         entry.passwordRequestID = nil
         entry.sshTarget = nil
         entry.hostKeyRequest = nil
@@ -30,6 +33,7 @@ extension TunnelSupervisor {
         entry.retryTimer?.cancel()
         entry.retryTimer = nil
         entry.retryAt = nil
+        terminateP2P(entry)
         if entry.process != nil {
             terminate(entry)
         } else {
@@ -42,6 +46,7 @@ extension TunnelSupervisor {
         guard entry.process != nil else { return startLocked(entry) }
         entry.desired = true
         entry.relaunchNow = true
+        terminateP2P(entry)
         terminate(entry)
     }
 
@@ -54,6 +59,103 @@ extension TunnelSupervisor {
             if entry.generation == generation, entry.process === process, process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
             }
+        }
+    }
+
+    private func terminateP2P(_ entry: Entry) {
+        guard let process = entry.p2pProcess else { return }
+        entry.p2pGeneration += 1
+        process.terminate()
+        entry.p2pProcess = nil
+        let generation = entry.p2pGeneration
+        queue.asyncAfter(deadline: .now() + 3) {
+            if entry.p2pGeneration == generation, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+    }
+
+    private func launchP2PBridge(_ entry: Entry) {
+        guard entry.config.kind == .p2p,
+              let key = entry.p2pPreSharedKey,
+              entry.p2pProcess == nil else { return }
+        guard FileManager.default.isExecutableFile(atPath: p2pBridgePath) else {
+            entry.message = "找不到 mtunl-p2p-bridge，请重新构建完整应用"
+            return
+        }
+        let config = entry.config
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: p2pBridgePath)
+        let masterIP = config.p2pMasterIP ?? (config.p2pRole == .master ? config.p2pVirtualIP : "10.0.0.1")
+        process.arguments = [
+            "--mode", config.p2pRole == .master ? "master" : "peer",
+            "--local", "127.0.0.1:\(config.listenPort)",
+            "--ip", config.p2pVirtualIP,
+            "--master", masterIP,
+        ]
+        let keyPipe = Pipe()
+        process.standardInput = keyPipe
+        var frame = Data()
+        var size = UInt32(key.utf8.count).bigEndian
+        withUnsafeBytes(of: &size) { frame.append(contentsOf: $0) }
+        frame.append(contentsOf: key.utf8)
+        keyPipe.fileHandleForWriting.write(frame)
+        keyPipe.fileHandleForWriting.closeFile()
+        frame.resetBytes(in: 0..<frame.count)
+        process.standardOutput = FileHandle.nullDevice
+        let errorPipe = Pipe()
+        process.standardError = errorPipe
+        process.standardError = errorPipe
+        entry.p2pGeneration += 1
+        let generation = entry.p2pGeneration
+        errorPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty { handle.readabilityHandler = nil }
+            else {
+                let text = String(decoding: data, as: UTF8.self)
+                self?.queue.async {
+                    guard entry.p2pGeneration == generation,
+                          entry.p2pProcess === process else { return }
+                    for line in text.split(whereSeparator: \.isNewline) {
+                        let value = String(line)
+                        if value == "MTUNL_P2P_READY" {
+                            entry.p2pReady = true
+                            if entry.sshReady { entry.running() }
+                        } else if value == "MTUNL_P2P_AUTH_FAILED" {
+                            entry.desired = false
+                            entry.relaunchNow = false
+                            entry.state = .failed
+                            entry.message = "P2P 预共享密钥校验失败"
+                            self?.terminateP2P(entry)
+                            self?.terminate(entry)
+                        } else if value.hasPrefix("MTUNL_P2P_"), !value.isEmpty {
+                            entry.message = String(value.dropFirst("MTUNL_P2P_".count).prefix(300))
+                        }
+                    }
+                }
+            }
+        }
+        process.terminationHandler = { [weak self] finished in
+            self?.queue.async {
+                guard entry.p2pGeneration == generation,
+                      entry.p2pProcess === process else { return }
+                entry.p2pProcess = nil
+                if entry.desired, !entry.stopping,
+                   finished.terminationStatus != 0 {
+                    entry.desired = false
+                    entry.relaunchNow = false
+                    entry.state = .failed
+                    entry.message = "P2P 虚拟网卡或预共享密钥校验失败"
+                    self?.terminate(entry)
+                }
+            }
+        }
+        do {
+            try process.run()
+            keyPipe.fileHandleForReading.closeFile()
+            entry.p2pProcess = process
+        } catch {
+            entry.message = "无法启动 P2P 虚拟网卡：\(error.localizedDescription)"
         }
     }
 
@@ -79,9 +181,21 @@ extension TunnelSupervisor {
         guard entry.desired, entry.process == nil else { return }
         
         let passwordFallback = entry.config.sshAuthMethod == .password || entry.oneTimePassword != nil
+        if entry.config.kind == .p2p {
+            let bytes = Array((entry.p2pPreSharedKey ?? "").utf8)
+            guard !bytes.isEmpty, bytes.count <= 1023,
+                  bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+                entry.desired = false
+                entry.state = .failed
+                entry.message = "建立 P2P 连接必须提供预共享密钥"
+                return
+            }
+        }
         let useBridge = entry.config.kind.usesSSH && (resolver == nil || entry.oneTimePassword != nil)
         entry.usesBridge = useBridge
         entry.eventBuffer.removeAll()
+        entry.sshReady = false
+        entry.p2pReady = false
         entry.connectionError = nil
         entry.hostKeyEvent = nil
         let command: ToolCommand
@@ -177,6 +291,7 @@ extension TunnelSupervisor {
         do {
             try process.run()
             secretPipe?.fileHandleForReading.closeFile()
+            launchP2PBridge(entry)
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
             return scheduleRetry(entry, reason: "无法启动：\(error.localizedDescription)")
@@ -204,7 +319,10 @@ extension TunnelSupervisor {
                 let line = String(decoding: entry.eventBuffer.prefix(upTo: newline), as: UTF8.self)
                 entry.eventBuffer.removeSubrange(...newline)
                 if line == "MTUNL_AUTHENTICATED", entry.process != nil, !entry.stopping, entry.desired {
-                    entry.running()
+                    entry.sshReady = true
+                    if entry.config.kind != .p2p || entry.p2pReady {
+                        entry.running()
+                    }
                 }
                 if line.hasPrefix("MTUNL_TARGET "), let target = SSHTarget(event: line) {
                     entry.sshTarget = target
@@ -256,6 +374,7 @@ extension TunnelSupervisor {
         entry.errorPipe = nil
         entry.process = nil
         entry.stopping = false
+        terminateP2P(entry)
 
         if entry.pendingRemoval {
             entries[entry.config.id] = nil

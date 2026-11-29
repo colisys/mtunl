@@ -30,10 +30,12 @@ public enum CommandBuilderError: LocalizedError, Equatable {
     case invalidSessionPassword
     case unknownSSHTarget
     case noTerminalSession
+    case invalidP2PPreSharedKey
     public var errorDescription: String? {
         switch self {
         case .invalidSessionPassword: return "会话密码必须为 1–1023 字节 UTF-8，且不含控制字符"
         case .noTerminalSession: return "socat 中继不提供终端会话"
+        case .invalidP2PPreSharedKey: return "P2P 预共享密钥必须为 1–1023 字节 UTF-8，且不含控制字符"
 
         case .toolNotFound(let name): return "找不到 \(name)，请先安装（如 brew install \(name)）"
         case .unknownSSHTarget: return "尚未确认 SSH 认证目标，拒绝发送密码"
@@ -99,6 +101,13 @@ public enum CommandBuilder {
             args += ["-D", "\(bind):\(config.listenPort)"]
         case .relay:
             break
+        case .p2p:
+            let relayPort = config.targetPort
+            if config.p2pRole == .master {
+                args += ["-R", "127.0.0.1:\(relayPort):127.0.0.1:\(config.listenPort)"]
+            } else {
+                args += ["-L", "127.0.0.1:\(config.listenPort):127.0.0.1:\(relayPort)"]
+            }
         }
         // `--` stops option parsing so a destination can never be read as a flag.
         args += ["--", config.destination]

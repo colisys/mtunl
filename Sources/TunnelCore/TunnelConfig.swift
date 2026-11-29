@@ -5,6 +5,12 @@ public enum SSHAuthMethod: String, Codable, Sendable, CaseIterable {
     case privateKey = "密钥"
 }
 
+/// Side of an SSH-backed P2P session.
+public enum P2PRole: String, Codable, Sendable, CaseIterable {
+    case master = "房主"
+    case peer = "加入者"
+}
+
 /// A saved tunnel definition. Only the *path* of an identity file is stored;
 /// no passwords or key material ever touch this model.
 
@@ -14,6 +20,7 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
         case id, name, kind, host, user, sshPort, identityFile, jumpHost
         case bindAddress, listenPort, targetHost, targetPort, autoStart
         case sshAuthMethod
+        case p2pRole, p2pVirtualIP, p2pMasterIP
     }
     
     public var id: UUID
@@ -35,6 +42,11 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
     /// SSH authentication method: password or private key
     public var sshAuthMethod: SSHAuthMethod
 
+    /// P2P only: room role, virtual address, and the declared room-master address.
+    public var p2pRole: P2PRole
+    public var p2pVirtualIP: String
+    public var p2pMasterIP: String?
+
 
     public static let loopback = "127.0.0.1"
 
@@ -52,7 +64,10 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
         targetHost: String = "localhost",
         targetPort: Int = 0,
         autoStart: Bool = false,
-        sshAuthMethod: SSHAuthMethod = .privateKey
+        sshAuthMethod: SSHAuthMethod = .privateKey,
+        p2pRole: P2PRole = .peer,
+        p2pVirtualIP: String = "10.0.0.2",
+        p2pMasterIP: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -68,6 +83,9 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
         self.targetPort = targetPort
         self.autoStart = autoStart
         self.sshAuthMethod = sshAuthMethod
+        self.p2pRole = p2pRole
+        self.p2pVirtualIP = p2pVirtualIP
+        self.p2pMasterIP = p2pMasterIP
 
     }
 
@@ -91,6 +109,9 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
             return "本地 → 远程：SOCKS5 \(bindAddress):\(listenPort)（经 \(destination)）"
         case .relay:
             return "本地 → 目标：\(bindAddress):\(listenPort) → \(targetHost):\(targetPort)"
+        case .p2p:
+            let master = p2pMasterIP ?? p2pVirtualIP
+            return "SSH P2P（\(p2pRole.rawValue)）：\(p2pVirtualIP) / 房主 \(master)（经 \(destination)）"
         }
     }
 }
@@ -112,6 +133,9 @@ extension TunnelConfig: Codable {
         targetPort = try container.decode(Int.self, forKey: .targetPort)
         autoStart = try container.decode(Bool.self, forKey: .autoStart)
         sshAuthMethod = try container.decodeIfPresent(SSHAuthMethod.self, forKey: .sshAuthMethod) ?? .privateKey
+        p2pRole = try container.decodeIfPresent(P2PRole.self, forKey: .p2pRole) ?? .peer
+        p2pVirtualIP = try container.decodeIfPresent(String.self, forKey: .p2pVirtualIP) ?? "10.0.0.2"
+        p2pMasterIP = try container.decodeIfPresent(String.self, forKey: .p2pMasterIP)
 
     }
     
@@ -131,6 +155,9 @@ extension TunnelConfig: Codable {
         try container.encode(targetPort, forKey: .targetPort)
         try container.encode(autoStart, forKey: .autoStart)
         try container.encode(sshAuthMethod, forKey: .sshAuthMethod)
+        try container.encode(p2pRole, forKey: .p2pRole)
+        try container.encode(p2pVirtualIP, forKey: .p2pVirtualIP)
+        try container.encodeIfPresent(p2pMasterIP, forKey: .p2pMasterIP)
 
     }
 }

@@ -69,14 +69,18 @@ public struct ControlRequest: Codable, Sendable {
     public var oneTimePassword: String?
     public var passwordRequestID: UUID?
     public var hostKeyRequestID: UUID?
+    /// P2P pre-shared key. Session-only; never persisted or included in argv/logs.
+    public var p2pPreSharedKey: String?
 
     public init(command: String, target: String? = nil, oneTimePassword: String? = nil,
-                passwordRequestID: UUID? = nil, hostKeyRequestID: UUID? = nil) {
-        self.command = command == "start" && oneTimePassword != nil ? "startSession" : command
+                passwordRequestID: UUID? = nil, hostKeyRequestID: UUID? = nil,
+                p2pPreSharedKey: String? = nil) {
+        self.command = command == "start" && (oneTimePassword != nil || p2pPreSharedKey != nil) ? "startSession" : command
         self.target = target
         self.oneTimePassword = oneTimePassword
         self.passwordRequestID = passwordRequestID
         self.hostKeyRequestID = hostKeyRequestID
+        self.p2pPreSharedKey = p2pPreSharedKey
     }
 }
 

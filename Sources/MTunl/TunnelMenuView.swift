@@ -157,8 +157,10 @@ private struct TunnelRow: View {
                 Menu {
                     Button("编辑", action: edit)
                     Button("复制命令", action: copy)
-                    Button("打开终端会话", action: openTerminal)
-                    Button("SFTP 文件管理", action: openSFTP)
+                    if config.kind != .p2p {
+                        Button("打开终端会话", action: openTerminal)
+                        Button("SFTP 文件管理", action: openSFTP)
+                    }
                     Divider()
                     Button("删除", role: .destructive, action: delete)
                 } label: {

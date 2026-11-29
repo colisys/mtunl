@@ -64,6 +64,25 @@ final class CommandBuilderTests: XCTestCase {
         ])
     }
 
+    func testP2PMasterAndPeerForwardSpecifications() throws {
+        var master = base(.p2p)
+        master.listenPort = 49001
+        master.targetPort = 49002
+        master.p2pRole = .master
+        master.p2pVirtualIP = "10.0.0.1"
+        let masterArgs = try CommandBuilder.command(for: master).arguments
+        let masterIndex = try XCTUnwrap(masterArgs.firstIndex(of: "-R"))
+        XCTAssertEqual(masterArgs[masterIndex + 1], "127.0.0.1:49002:127.0.0.1:49001")
+
+        var peer = master
+        peer.p2pRole = .peer
+        peer.p2pVirtualIP = "10.0.0.2"
+        peer.p2pMasterIP = "10.0.0.1"
+        let peerArgs = try CommandBuilder.command(for: peer).arguments
+        let peerIndex = try XCTUnwrap(peerArgs.firstIndex(of: "-L"))
+        XCTAssertEqual(peerArgs[peerIndex + 1], "127.0.0.1:49001:127.0.0.1:49002")
+    }
+
     func testTerminalSessionIsInteractiveWithoutForwards() throws {
         let command = try CommandBuilder.terminalSession(for: base(.local))
         XCTAssertEqual(command.executable, "/usr/bin/ssh")

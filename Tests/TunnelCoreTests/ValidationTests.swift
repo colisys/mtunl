@@ -47,6 +47,29 @@ final class ValidationTests: XCTestCase {
         try config.validate()
     }
 
+    func testP2PAddressAndRoleValidation() throws {
+        var master = valid()
+        master.kind = .p2p
+        master.listenPort = 49001
+        master.targetPort = 49002
+        master.p2pRole = .master
+        master.p2pVirtualIP = "10.0.0.1"
+        master.p2pMasterIP = "10.0.0.1"
+        try master.validate()
+
+        var peer = master
+        peer.p2pRole = .peer
+        peer.p2pVirtualIP = "10.0.0.2"
+        peer.p2pMasterIP = "10.0.0.1"
+        try peer.validate()
+
+        peer.p2pVirtualIP = "192.168.1.2"
+        XCTAssertThrowsError(try peer.validate())
+        peer.p2pVirtualIP = "10.0.0.2"
+        peer.p2pMasterIP = nil
+        XCTAssertThrowsError(try peer.validate())
+    }
+
     func testIdentityFileMustBeAbsoluteOrHome() {
         var config = valid()
         config.identityFile = "relative/key"
