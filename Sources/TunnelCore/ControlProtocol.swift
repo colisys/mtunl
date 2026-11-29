@@ -2,7 +2,7 @@ import Foundation
 
 public enum ControlProtocol {
     // Replace older daemons that do not forward the IPv6 direct opt-in.
-    public static let version = 10
+    public static let version = 15
 }
 
 public enum TunnelState: String, Codable, Sendable {

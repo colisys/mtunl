@@ -52,31 +52,76 @@ private func transfer(_ socket: Int32, sending: Int32? = nil) -> Int32? {
 }
 
 func runUTunWorker(_ args: [String]) -> Bool {
-    guard geteuid() == 0, args.count == 6, let uuid = UUID(uuidString: args[2]), uuid.uuidString == args[2],
+    guard geteuid() == 0, args.count == 5, let uuid = UUID(uuidString: args[2]), uuid.uuidString == args[2],
           let uid = uid_t(args[3]), uid != 0, uid != uid_t.max, String(uid) == args[3],
-          isAddressInTen(args[4]), isAddressInTen(args[5]), args[4] != args[5] else { return false }
+          isAddressInTen(args[4]) else { return false }
     alarm(10) // Includes connect and handoff even if the requester disappears.
     let sock = socket(AF_UNIX, SOCK_STREAM, 0)
     guard sock >= 0 else { return false }; defer { close(sock) }
     guard unixAddress(endpoint(args[2]), { Darwin.connect(sock, $0, $1) }) == 0, peerIs(sock, uid),
-          let (fd, name) = openUTun() else { return false }; defer { close(fd) }
-    // macOS installs a host route to the point-to-point destination, not to our own IP.
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
-    p.arguments = [name, "inet", args[4], args[5], "netmask", "0xffffffff", "up"]
-    p.environment = [:]
-    do { try p.run() } catch { return false }
-    let limit = ProcessInfo.processInfo.systemUptime + 4
-    while p.isRunning && ProcessInfo.processInfo.systemUptime < limit { usleep(20_000) }
-    if p.isRunning { kill(p.processIdentifier, SIGKILL); return false }
-    return p.terminationStatus == 0 && transfer(sock, sending: fd) != nil
+          let (fd, name) = openUTun() else { return false }
+    func configure(destination: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
+        p.arguments = [name, "inet", args[4], destination, "netmask", "0xffffffff", "up"]
+        p.environment = [:]
+        do { try p.run() } catch { return false }
+        let limit = ProcessInfo.processInfo.systemUptime + 4
+        while p.isRunning && ProcessInfo.processInfo.systemUptime < limit { usleep(20_000) }
+        if p.isRunning { kill(p.processIdentifier, SIGKILL); return false }
+        return p.terminationStatus == 0
+    }
+
+    // Start with only the local address. The authenticated peer IP is not known yet.
+    guard configure(destination: args[4]), transfer(sock, sending: fd) != nil else { return false }
+
+    // Keep the worker and route socket alive. A room can receive a reconnect or
+    // switch to another CIDR-allowed peer without creating a second utun.
+    alarm(0)
+    while true {
+        var octets = [UInt8](repeating: 0, count: 4)
+        var offset = 0
+        while offset < 4 {
+            let count = octets.withUnsafeMutableBytes {
+                read(sock, $0.baseAddress!.advanced(by: offset), 4 - offset)
+            }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return false }
+            offset += count
+        }
+        let destination = octets.map(String.init).joined(separator: ".")
+        guard isAddressInTen(destination), destination != args[4] else {
+            var status: UInt8 = 0
+            _ = send(sock, &status, 1, 0)
+            continue
+        }
+        alarm(6)
+        var status: UInt8 = configure(destination: destination) ? 1 : 0
+        guard send(sock, &status, 1, 0) == 1 else { return false }
+        alarm(0)
+    }
 }
 
 private func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 private var interrupted: sig_atomic_t = 0
 
-func authorizedUTun(ip: String, remoteIP: String) -> Int32? {
+struct PreparedUTun {
+    let fd: Int32
+    let routeSocket: Int32
+
+    func installRoute(to ip: String) -> Bool {
+        let octets = ip.split(separator: ".").compactMap { UInt8($0) }
+        guard octets.count == 4 else { return false }
+        var timeout = timeval(tv_sec: 8, tv_usec: 0)
+        guard setsockopt(routeSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
+              octets.withUnsafeBytes({ send(routeSocket, $0.baseAddress, 4, 0) }) == 4 else { return false }
+        var status: UInt8 = 0
+        return recv(routeSocket, &status, 1, 0) == 1 && status == 1
+    }
+}
+
+func prepareAuthorizedUTun(ip: String) -> PreparedUTun? {
     // Let shutdown unwind the prompt and remove the rendezvous directory.
     let oldTerm = signal(SIGTERM) { _ in interrupted = 1 }
     let oldInt = signal(SIGINT) { _ in interrupted = 1 }
@@ -94,7 +139,7 @@ func authorizedUTun(ip: String, remoteIP: String) -> Int32? {
     guard unixAddress(path, { Darwin.bind(listener, $0, $1) }) == 0 else { return nil }; defer { unlink(path) }
     guard listen(listener, 1) == 0, fcntl(listener, F_SETFL, O_NONBLOCK) == 0 else { return nil }
 
-    let command = "exec /usr/bin/env -i " + [binary, "--utun-worker", token, String(getuid()), ip, remoteIP].map(shellQuote).joined(separator: " ") + " </dev/null >/dev/null 2>&1"
+    let command = "exec /usr/bin/env -i " + [binary, "--utun-worker", token, String(getuid()), ip].map(shellQuote).joined(separator: " ") + " </dev/null >/dev/null 2>&1"
     let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -102,7 +147,8 @@ func authorizedUTun(ip: String, remoteIP: String) -> Int32? {
     p.environment = [:]; p.standardInput = FileHandle.nullDevice
     p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
     do { try p.run() } catch { return nil }
-    defer { if p.isRunning { p.terminate() } }
+    var handedOff = false
+    defer { if !handedOff && p.isRunning { p.terminate() } }
     var pollFD = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
     let limit = ProcessInfo.processInfo.systemUptime + 65
     while interrupted == 0 && ProcessInfo.processInfo.systemUptime < limit {
@@ -111,13 +157,18 @@ func authorizedUTun(ip: String, remoteIP: String) -> Int32? {
         if ready < 0 { return nil }
         if ready == 0 { if !p.isRunning { return nil }; continue }
         let sock = accept(listener, nil, nil)
-        guard sock >= 0 else { continue }; defer { close(sock) }
+        guard sock >= 0 else { continue }
+        defer { if !handedOff { close(sock) } }
         guard peerIs(sock, 0) else { continue }
         var wait = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
         let handoffLimit = ProcessInfo.processInfo.systemUptime + 10
         while interrupted == 0 && ProcessInfo.processInfo.systemUptime < handoffLimit {
             let n = poll(&wait, 1, 100)
-            if n > 0 { return transfer(sock) }
+            if n > 0 {
+                guard let fd = transfer(sock) else { return nil }
+                handedOff = true
+                return PreparedUTun(fd: fd, routeSocket: sock)
+            }
             if n < 0 && errno != EINTR { break }
         }
         return nil

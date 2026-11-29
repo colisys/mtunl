@@ -16,6 +16,7 @@ struct TunnelMenuView: View {
                 TunnelEditor(
                     initial: config,
                     isNew: !model.configs.contains(where: { $0.id == config.id }),
+                    hasP2PKey: model.hasP2PKey(for: config),
                     save: { updated, p2pKey in
                         if model.upsert(updated, p2pPreSharedKey: p2pKey) { editing = nil }
                     },

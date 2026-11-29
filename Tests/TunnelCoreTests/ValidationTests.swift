@@ -68,11 +68,26 @@ final class ValidationTests: XCTestCase {
         master.p2pRole = .master
         master.p2pVirtualIP = "10.0.0.1"
         master.p2pMasterIP = "10.0.0.1"
+        master.p2pPeerIP = "10.0.0.2,10.8.0.0/24,10.9.0.0/16"
         try master.validate()
         master.autoStart = true // Legacy configs must still allow manual startup.
         try master.validate()
 
+        master.p2pPeerIP = "10.0.0.1,10.8.0.0/24"
+        XCTAssertThrowsError(try master.validate())
+        master.p2pPeerIP = "10.8.0.2/24"
+        XCTAssertThrowsError(try master.validate())
+        master.p2pVirtualIP = "10.8.0.2"
+        master.p2pMasterIP = "10.8.0.2"
+        master.p2pPeerIP = "10.8.0.0/24"
+        try master.validate()
+        master.p2pPeerIP = "10.8.0.2/33"
+        XCTAssertThrowsError(try master.validate())
+        master.p2pPeerIP = nil
+        XCTAssertThrowsError(try master.validate())
+
         var peer = master
+        peer.p2pPeerIP = nil
         peer.autoStart = false
         peer.p2pRole = .peer
         peer.p2pVirtualIP = "10.0.0.2"

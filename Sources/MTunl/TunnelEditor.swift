@@ -5,6 +5,7 @@ import TunnelCore
 /// never turns into a bogus number; `validate()` has the final say on save.
 struct TunnelEditor: View {
     let isNew: Bool
+    let hasP2PKey: Bool
     let save: (TunnelConfig, String?) -> Void
     let cancel: () -> Void
 
@@ -17,11 +18,13 @@ struct TunnelEditor: View {
     @State private var jump: String
     @State private var p2pVirtualIP: String
     @State private var p2pMasterIP: String
+    @State private var p2pPeerIP: String
     @State private var p2pKey: String
     @State private var error: String?
 
-    init(initial: TunnelConfig, isNew: Bool, save: @escaping (TunnelConfig, String?) -> Void, cancel: @escaping () -> Void) {
+    init(initial: TunnelConfig, isNew: Bool, hasP2PKey: Bool = false, save: @escaping (TunnelConfig, String?) -> Void, cancel: @escaping () -> Void) {
         self.isNew = isNew
+        self.hasP2PKey = hasP2PKey
         self.save = save
         self.cancel = cancel
         _config = State(initialValue: initial)
@@ -33,6 +36,7 @@ struct TunnelEditor: View {
         _jump = State(initialValue: initial.jumpHost ?? "")
         _p2pVirtualIP = State(initialValue: initial.p2pVirtualIP)
         _p2pMasterIP = State(initialValue: initial.p2pMasterIP ?? "")
+        _p2pPeerIP = State(initialValue: initial.p2pPeerIP ?? "")
         _p2pKey = State(initialValue: "")
     }
 
@@ -121,9 +125,9 @@ struct TunnelEditor: View {
                 Text("仅当双方都开启时，才会向对端分享本机公网 IPv6 地址和 UDP 端口。无法直连时使用 SSH 中继。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                SecureField("预共享密钥（房主和加入者必须相同）", text: $p2pKey)
+                SecureField(hasP2PKey ? "预共享密钥（留空继续使用）" : "预共享密钥（房主和加入者必须相同）", text: $p2pKey)
                     .textFieldStyle(.roundedBorder).controlSize(.small)
-                Text("密钥仅保存在本次应用进程内存，不写入配置文件或命令行；关闭应用后需要重新输入。")
+                Text(hasP2PKey ? "已在本次应用进程中保存密钥；留空表示继续使用，无需重新输入。" : "密钥仅保存在本次应用进程内存，不写入配置文件或命令行；关闭应用后需要重新输入。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
@@ -132,10 +136,13 @@ struct TunnelEditor: View {
                     if config.p2pRole == .peer {
                         TextField("房主 IP", text: $p2pMasterIP)
                             .textFieldStyle(.roundedBorder)
+                    } else {
+                        TextField("加入者 IP/CIDR（逗号分隔）", text: $p2pPeerIP)
+                            .textFieldStyle(.roundedBorder)
                     }
                 }
                 .controlSize(.small)
-                Text("服务器只作为 SSH 中继，不安装任何 MTunl 服务端软件。房主选择房主角色；加入者填写房主的 10.0.0.0/8 地址。")
+                Text("服务器只作为 SSH 中继，不安装任何 MTunl 服务端软件。房主可填加入者 IP 或 CIDR（逗号分隔），加入者只填房主虚拟 IP。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -209,9 +216,12 @@ struct TunnelEditor: View {
             result.p2pVirtualIP = p2pVirtualIP.trimmingCharacters(in: .whitespaces)
             if config.p2pRole == .master {
                 result.p2pMasterIP = result.p2pVirtualIP
+                let peer = p2pPeerIP.trimmingCharacters(in: .whitespaces)
+                result.p2pPeerIP = peer.isEmpty ? nil : peer
             } else {
                 let master = p2pMasterIP.trimmingCharacters(in: .whitespaces)
                 result.p2pMasterIP = master.isEmpty ? nil : master
+                result.p2pPeerIP = nil
             }
         }
         if !config.kind.needsTarget { result.targetHost = "" }
@@ -236,14 +246,21 @@ struct TunnelEditor: View {
             try built.validate()
             if built.kind == .p2p {
                 let bytes = Array(p2pKey.utf8)
-                guard !bytes.isEmpty, bytes.count <= 1023,
-                      bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
-                    error = "P2P 预共享密钥不能为空，且必须为 1–1023 字节且不能含控制字符"
-                    return
+                if p2pKey.isEmpty {
+                    guard hasP2PKey else {
+                        error = "首次保存或启动 P2P 时必须填写预共享密钥"
+                        return
+                    }
+                } else {
+                    guard bytes.count <= 1023,
+                          bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+                        error = "P2P 预共享密钥必须为 1–1023 字节且不能含控制字符"
+                        return
+                    }
                 }
             }
             error = nil
-            save(built, built.kind == .p2p ? p2pKey : nil)
+            save(built, built.kind == .p2p && !p2pKey.isEmpty ? p2pKey : nil)
         } catch {
             self.error = error.localizedDescription
         }

@@ -92,6 +92,35 @@ private func receiveExact(_ fd: Int32, count: Int) -> Data? {
     return Data(data)
 }
 
+private func ipv4Value(_ address: String) -> UInt32? {
+    let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return nil }
+    var value: UInt32 = 0
+    for part in parts {
+        guard let octet = UInt32(part), octet <= 255 else { return nil }
+        value = (value << 8) | octet
+    }
+    return value
+}
+
+private func peerIPAllowed(_ peer: String, whitelist: String) -> Bool {
+    guard let peerValue = ipv4Value(peer) else { return false }
+    for item in whitelist.split(separator: ",", omittingEmptySubsequences: false) {
+        let entry = item.trimmingCharacters(in: .whitespaces)
+        if !entry.contains("/") {
+            if ipv4Value(entry) == peerValue { return true }
+            continue
+        }
+        let pieces = entry.split(separator: "/", omittingEmptySubsequences: false)
+        guard pieces.count == 2,
+              let base = ipv4Value(String(pieces[0])),
+              let prefix = Int(pieces[1]), (8...32).contains(prefix) else { continue }
+        let mask: UInt32 = UInt32.max << UInt32(32 - prefix)
+        if peerValue & mask == base & mask && base >> 24 == 10 { return true }
+    }
+    return false
+}
+
 private func parseLocal(_ value: String) -> (host: String, port: UInt16)? {
     guard let colon = value.lastIndex(of: ":") else { return nil }
     let host = String(value[..<colon])
@@ -223,10 +252,8 @@ func isAddressInTen(_ address: String) -> Bool {
 }
 
 private func relay(_ tcp: Int32, _ utun: Int32, direct: IPv6Direct? = nil) {
-    let utunToTCP = DispatchQueue(label: "mtunl.p2p.utun")
-    let tcpToUTun = DispatchQueue(label: "mtunl.p2p.tcp")
-    let finished = DispatchSemaphore(value: 0)
     let streamWriter = NSLock()
+    let cancelled = DispatchSemaphore(value: 0)
 
     @Sendable func sshWrite(_ packet: Data) -> Bool {
         streamWriter.lock(); defer { streamWriter.unlock() }
@@ -249,31 +276,39 @@ private func relay(_ tcp: Int32, _ utun: Int32, direct: IPv6Direct? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { direct.receivePackets(deliver) }
     }
 
-    utunToTCP.async {
+    let tcpClosed = DispatchSemaphore(value: 0)
+
+    DispatchQueue(label: "mtunl.p2p.utun").async {
         var buffer = [UInt8](repeating: 0, count: 65535)
+        var pollFD = pollfd(fd: utun, events: Int16(POLLIN), revents: 0)
         while true {
-            let size = buffer.count
-            let count = buffer.withUnsafeMutableBytes { ptr in
-                recv(utun, ptr.baseAddress, size, 0)
+            if cancelled.wait(timeout: .now()) == .success { return }
+            guard poll(&pollFD, 1, 200) > 0 else {
+                if pollFD.revents & Int16(POLLNVAL) != 0 { return }
+                continue
             }
-            if count <= 0 { break }
+            let bufferSize = buffer.count
+            let count = buffer.withUnsafeMutableBytes { ptr in
+                recv(utun, ptr.baseAddress, bufferSize, 0)
+            }
+            if count <= 0 { return }
             guard count >= 24, buffer[0] == 0, buffer[1] == 0, buffer[2] == 0,
                   buffer[3] == UInt8(AF_INET), buffer[4] >> 4 == 4 else { continue }
             let packet = Data(buffer[4..<count])
-            if direct?.sendPacket(packet) != true, !sshWrite(packet) { break }
+            if direct?.sendPacket(packet) != true, !sshWrite(packet) { return }
         }
-        finished.signal()
     }
 
-    tcpToUTun.async {
+    DispatchQueue(label: "mtunl.p2p.tcp").async {
         while let packet = readFrame(tcp) {
             if packet.first == 0 { direct?.update(Data(packet.dropFirst())) }
             else { deliver(packet) }
         }
-        finished.signal()
+        tcpClosed.signal()
     }
 
-    finished.wait()
+    tcpClosed.wait()
+    cancelled.signal()
 }
 
 let args = CommandLine.arguments
@@ -290,10 +325,15 @@ guard let mode = option("--mode"), (mode == "master" || mode == "peer"),
     fail("INVALID_ARGUMENTS")
 }
 let expectedMasterIP = option("--master")
+let expectedPeerIP = option("--peers")
 if mode == "peer" {
     guard let expectedMasterIP, isAddressInTen(expectedMasterIP), expectedMasterIP != virtualIP else {
         fail("INVALID_ARGUMENTS")
     }
+}
+if mode == "master" {
+    guard let expectedPeerIP, !expectedPeerIP.isEmpty,
+          !expectedPeerIP.split(separator: ",").isEmpty else { fail("INVALID_ARGUMENTS") }
 }
 let keyFrame = readExact(.standardInput, count: 4)
 guard let keyFrame,
@@ -302,20 +342,27 @@ let keyLength = keyFrame.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).big
 guard keyLength > 0, keyLength <= 1023,
       let key = readExact(.standardInput, count: Int(keyLength)) else { fail("INVALID_PSK") }
 
-private func runSession(_ tcp: Int32, peer: AuthenticatedPeer) -> Never {
-    FileHandle.standardError.write(Data("MTUNL_P2P_CONFIGURING_ROUTE\n".utf8))
-    guard let utun = authorizedUTun(ip: virtualIP, remoteIP: peer.ip) else { fail("UTUN_PERMISSION_DENIED") }
-    // Do not report running until both sides have set up the route (including any admin prompts).
+private func runSession(_ tcp: Int32, peer: AuthenticatedPeer, prepared: PreparedUTun,
+                       routeInstalled: inout Bool) -> Bool {
+    if !routeInstalled {
+        FileHandle.standardError.write(Data("MTUNL_P2P_CONFIGURING_ROUTE\n".utf8))
+        guard prepared.installRoute(to: peer.ip) else { return false }
+        routeInstalled = true
+    }
+    // Do not report running until both sides have installed their peer route.
     guard setReadTimeout(tcp, seconds: 85), sendAll(tcp, Data([1])),
-          receiveExact(tcp, count: 1) == Data([1]) else { fail("REMOTE_ROUTE_NOT_READY") }
-    guard setReadTimeout(tcp, seconds: 0) else { fail("SOCKET_FAILED") }
+          receiveExact(tcp, count: 1) == Data([1]) else { return false }
+    guard setReadTimeout(tcp, seconds: 0) else { return false }
     FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
     FileHandle.standardError.write(Data("MTUNL_P2P_RELAY\n".utf8))
-    relay(tcp, utun, direct: peer.directKeys.flatMap(IPv6Direct.init(keys:)))
-    fail("DISCONNECTED")
+    relay(tcp, prepared.fd, direct: peer.directKeys.flatMap(IPv6Direct.init(keys:)))
+    close(tcp)
+    return true
 }
 
 if mode == "master" {
+    guard let prepared = prepareAuthorizedUTun(ip: virtualIP) else { fail("UTUN_PERMISSION_DENIED") }
+    var routeInstalled = false
     guard let listener = listenSocket(port: localAddress.port) else {
         fail("LISTEN_FAILED")
     }
@@ -331,13 +378,26 @@ if mode == "master" {
         if tcp < 0 { continue }
         if setReadTimeout(tcp, seconds: 5),
            let peer = authenticate(tcp, master: true, key: key, localIP: virtualIP) {
-            close(listener)
-            runSession(tcp, peer: peer)
+            guard let whitelist = expectedPeerIP, peerIPAllowed(peer.ip, whitelist: whitelist) else {
+                close(tcp)
+                FileHandle.standardError.write(Data("MTUNL_P2P_PEER_IP_MISMATCH\n".utf8))
+                continue
+            }
+            guard runSession(tcp, peer: peer, prepared: prepared, routeInstalled: &routeInstalled) else {
+                close(tcp)
+                FileHandle.standardError.write(Data("MTUNL_P2P_REMOTE_ROUTE_NOT_READY\n".utf8))
+                continue
+            }
+            routeInstalled = false
+            FileHandle.standardError.write(Data("MTUNL_P2P_AWAITING_PEER\n".utf8))
+        } else {
+            FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
+            close(tcp)
         }
-        FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
-        close(tcp)
     }
 } else {
+    var peerPrepared: PreparedUTun?
+    var routeInstalled = false
     FileHandle.standardError.write(Data("MTUNL_P2P_AWAITING_MASTER\n".utf8))
     while true {
         if let tcp = connectSocket(port: localAddress.port) {
@@ -353,7 +413,14 @@ if mode == "master" {
                   let peer = authenticate(tcp, master: false, key: key, localIP: virtualIP,
                                               initialHello: magic + rest) else { fail("AUTH_FAILED") }
             guard peer.ip == expectedMasterIP else { fail("MASTER_IP_MISMATCH") }
-            runSession(tcp, peer: peer)
+            guard let prepared = peerPrepared ?? prepareAuthorizedUTun(ip: virtualIP) else { fail("UTUN_PERMISSION_DENIED") }
+            peerPrepared = prepared
+            if runSession(tcp, peer: peer, prepared: prepared, routeInstalled: &routeInstalled) {
+                FileHandle.standardError.write(Data("MTUNL_P2P_AWAITING_MASTER\n".utf8))
+            } else {
+                close(tcp)
+                continue
+            }
         }
         Thread.sleep(forTimeInterval: 1)
     }

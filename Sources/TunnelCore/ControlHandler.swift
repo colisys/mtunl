@@ -132,6 +132,8 @@ public final class ControlHandler: @unchecked Sendable {
                 guard supervisor.supplyP2PKey(match.id, password: p2pKey) else {
                     return ControlResponse(success: false, error: "P2P 预共享密钥无效，请重新启动")
                 }
+            } else if request.passwordRequestID == nil, let password = request.oneTimePassword {
+                supervisor.start(match.id, oneTimePassword: password)
             } else {
                 guard supervisor.supplyPassword(match.id, requestID: request.passwordRequestID, password: request.oneTimePassword) else {
                     return ControlResponse(success: false, error: "密码请求已过期或目标尚未明确请求密码，请重新启动认证")

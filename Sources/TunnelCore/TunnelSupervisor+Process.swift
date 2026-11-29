@@ -25,7 +25,7 @@ extension TunnelSupervisor {
         }
         entry.desired = false
         entry.oneTimePassword = nil
-        entry.p2pPreSharedKey = nil
+        // The P2P key remains session-only and is reused across stop/start in this daemon process.
         entry.sshReady = false
         entry.p2pReady = false
         entry.passwordRequestID = nil
@@ -93,6 +93,9 @@ extension TunnelSupervisor {
         ]
         if config.p2pRole == .peer, let masterIP = config.p2pMasterIP {
             process.arguments! += ["--master", masterIP]
+        }
+        if config.p2pRole == .master, let peerIP = config.p2pPeerIP {
+            process.arguments! += ["--peers", peerIP]
         }
         if config.p2pIPv6Direct { process.arguments! += ["--ipv6-direct"] }
         let keyPipe = Pipe()
@@ -168,6 +171,10 @@ extension TunnelSupervisor {
                 guard entry.sshReady, !entry.p2pReady else { continue }
                 entry.state = .awaitingPeer
                 entry.message = "房间已启动，等待加入者…"
+            case "MTUNL_P2P_AWAITING_PEER":
+                guard entry.sshReady, entry.p2pReady else { continue }
+                entry.state = .awaitingPeer
+                entry.message = "加入者已断开，房间仍运行并等待加入者重新连接…"
             case "MTUNL_P2P_AWAITING_MASTER":
                 guard entry.sshReady, !entry.p2pReady else { continue }
                 entry.state = .awaitingPeer
@@ -189,6 +196,8 @@ extension TunnelSupervisor {
                 }
             case "MTUNL_P2P_UTUN_PERMISSION_DENIED":
                 entry.p2pFailure = "无法创建或配置虚拟网卡，请确认已允许 macOS 管理员授权"
+            case "MTUNL_P2P_PEER_IP_MISMATCH":
+                entry.p2pFailure = "加入者虚拟 IP 与房主配置不一致，已拒绝此错隧道或同 IP 顶号。"
             case "MTUNL_P2P_MASTER_IP_MISMATCH":
                 entry.p2pFailure = "房主实际虚拟 IP 与配置不一致，请核对「房主 IP」。"
             case "MTUNL_P2P_INCOMPATIBLE_PEER":
@@ -476,15 +485,9 @@ extension TunnelSupervisor {
             return
         }
         if entry.usesBridge && status == 79 && !signaled && entry.oneTimePassword == nil && entry.sshTarget != nil {
-            // Auto-fill only if the keychain already permits this daemon to read the item.
-            // A locked keychain or a denied item falls back to the SSH password request.
-            if let stored = MTunlKeychain.loadPassword(for: entry.config) {
-                entry.oneTimePassword = stored
-                entry.passwordRequestID = nil
-                entry.message = "使用钥匙串密码重试认证"
-                entry.attempts = 0
-                return launch(entry)
-            }
+            // mtunlctl/daemon must never read Keychain items. It is not a desktop UI and
+            // can outlive the app, so even a successful non-interactive read would create
+            // unexpected cross-process authorization prompts. Request the password in the app.
             entry.desired = false
             entry.relaunchNow = false
             entry.state = .failed

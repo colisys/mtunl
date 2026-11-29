@@ -50,7 +50,8 @@ final class SupervisorTests: XCTestCase {
                                   bindAddress: "127.0.0.1", listenPort: 6567,
                                   targetHost: "127.0.0.1", targetPort: 36272,
                                   p2pRole: .master, p2pVirtualIP: "10.0.0.2",
-                                  p2pMasterIP: "10.0.0.2")
+                                  p2pMasterIP: "10.0.0.2",
+                                  p2pPeerIP: "10.0.0.3")
         config.p2pIPv6Direct = ipv6Direct
         config.autoStart = true // Previously saved P2P configurations could carry this flag.
         let sup = TunnelSupervisor(backoff: Backoff(base: 0.02, cap: 0.02), stableAfter: 0.02,
@@ -81,7 +82,7 @@ final class SupervisorTests: XCTestCase {
             XCTAssertEqual(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey }, "room-secret")
             sup.stop(config.id)
             XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
-            XCTAssertNil(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey })
+            XCTAssertEqual(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey }, "room-secret")
         }
     }
 
@@ -102,6 +103,7 @@ final class SupervisorTests: XCTestCase {
             sup.stop(config.id)
             XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
             XCTAssertNil(sup.statuses().first?.p2pTransport)
+            XCTAssertEqual(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey }, "room-secret")
         }
     }
 

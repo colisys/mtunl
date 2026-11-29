@@ -35,6 +35,46 @@ extension TunnelConfig {
         return octets != [10, 0, 0, 0] && octets != [10, 255, 255, 255]
     }
 
+    private static func ipv4Value(_ address: String) -> UInt32? {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for part in parts {
+            guard let octet = UInt32(part), octet <= 255 else { return nil }
+            value = (value << 8) | octet
+        }
+        return value
+    }
+
+    private static func validP2PPeerEntry(_ entry: String) -> Bool {
+        let text = entry.trimmingCharacters(in: .whitespaces)
+        if !text.contains("/") { return isP2PAddress(text) }
+        let pieces = text.split(separator: "/", omittingEmptySubsequences: false)
+        guard pieces.count == 2,
+              let address = ipv4Value(String(pieces[0])),
+              let prefix = Int(pieces[1]), (8...32).contains(prefix),
+              isP2PAddress(String(pieces[0])) else { return false }
+        let mask: UInt32 = prefix == 0 ? 0 : (UInt32.max << UInt32(32 - prefix))
+        return address & mask == address
+    }
+
+    private static func validP2PPeerList(_ value: String) -> Bool {
+        let entries = value.split(separator: ",", omittingEmptySubsequences: false)
+        guard !entries.isEmpty else { return false }
+        return entries.allSatisfy { validP2PPeerEntry(String($0)) }
+    }
+
+    private static func peerListExcludesAddress(_ value: String, address: String) -> Bool {
+        guard let wanted = ipv4Value(address) else { return false }
+        for item in value.split(separator: ",", omittingEmptySubsequences: false) {
+            let text = item.trimmingCharacters(in: .whitespaces)
+            if !text.contains("/"), ipv4Value(text) == wanted {
+                return false
+            }
+        }
+        return true
+    }
+
     public func validate() throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, name.count <= 64,
@@ -67,6 +107,11 @@ extension TunnelConfig {
                     guard master == p2pVirtualIP else {
                         throw TunnelValidationError("房主模式的虚拟 IP 和房主 IP 必须一致")
                     }
+                }
+                guard let peers = p2pPeerIP,
+                      Self.validP2PPeerList(peers),
+                      Self.peerListExcludesAddress(peers, address: p2pVirtualIP) else {
+                    throw TunnelValidationError("房主必须填写加入者虚拟 IP 或 CIDR，多个条目用英文逗号分隔（如 10.8.0.2,10.8.0.0/24）")
                 }
             } else {
                 guard let master = p2pMasterIP, !master.isEmpty, Self.isP2PAddress(master) else {

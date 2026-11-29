@@ -21,6 +21,10 @@ final class TunnelModel: ObservableObject {
     private var launching = false
     /// P2P pre-shared keys exist only in this app process memory.
     private var p2pKeys: [UUID: String] = [:]
+    /// SSH passwords are read only by the desktop app, never by mtunlctl/daemon.
+    /// Cache in memory so repeated tunnel restarts do not re-trigger Keychain access.
+    private var sshPasswords: [UUID: String] = [:]
+    private var sshKeychainAttempted: Set<UUID> = []
     /// Keeps SFTP browser windows alive for the lifetime of the app.
     private var sftpWindows: [UUID: NSWindow] = [:]
     private static let statusPollInterval: UInt64 = 500_000_000
@@ -149,7 +153,19 @@ final class TunnelModel: ObservableObject {
         defer { requestAlertOpen = false }
         let alert = NSAlert()
         alert.messageText = "目标 SSH 需要登录密码"
-        alert.informativeText = "\(status.name) 需要服务器的 SSH 登录密码，不是 macOS 钥匙串密码。不勾选保存时，本次密码只保存在内存中。"
+        alert.informativeText = "\(status.name) 需要服务器的 SSH 登录密码。密钥串密码只由桌面界面读取一次并缓存到本次应用进程，不由 mtunlctl 后台进程重复访问。"
+        if let config = config(for: status.id),
+           !sshKeychainAttempted.contains(status.id),
+           let password = sshPasswords[status.id] ?? MTunlKeychain.loadPassword(for: config) {
+            sshPasswords[status.id] = password
+            sshKeychainAttempted.insert(status.id)
+            send("startSession", target: status.id.uuidString, oneTimePassword: password, passwordRequestID: token)
+            return
+        }
+        if sshKeychainAttempted.contains(status.id) {
+            sshPasswords[status.id] = nil
+            sshKeychainAttempted.remove(status.id)
+        }
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         let saveCheckbox = NSButton(
             checkboxWithTitle: "保存到钥匙串，以后自动认证",
@@ -172,9 +188,15 @@ final class TunnelModel: ObservableObject {
         guard statuses[status.id]?.passwordRequestID == token else { return }
         if response == .alertFirstButtonReturn && !password.isEmpty {
             if saveCheckbox.state == .on, let config = config(for: status.id) {
-                if !MTunlKeychain.savePassword(password, for: config) {
+                if MTunlKeychain.savePassword(password, for: config) {
+                    sshPasswords[status.id] = password
+                    sshKeychainAttempted.remove(status.id)
+                } else {
                     errorMessage = "无法保存 SSH 登录密码到钥匙串；本次连接仍会继续。"
                 }
+            } else {
+                sshPasswords[status.id] = nil
+                sshKeychainAttempted.remove(status.id)
             }
             send("startSession", target: status.id.uuidString, oneTimePassword: password, passwordRequestID: token)
         } else {
@@ -188,6 +210,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func status(for config: TunnelConfig) -> TunnelStatus? { statuses[config.id] }
+    func hasP2PKey(for config: TunnelConfig) -> Bool { p2pKeys[config.id]?.isEmpty == false }
 
     func isActive(_ config: TunnelConfig) -> Bool {
         guard let state = statuses[config.id]?.state else { return false }
@@ -209,8 +232,21 @@ final class TunnelModel: ObservableObject {
                 send("start", target: config.id.uuidString, p2pPreSharedKey: key)
             }
         } else {
-            if config.kind == .p2p, isActive(config) { p2pKeys[config.id] = nil }
-            send(isActive(config) ? "stop" : "start", target: config.id.uuidString, oneTimePassword: oneTimePassword)
+            // Stop/reconnect within the app preserves session-only credentials.
+            if isActive(config) {
+                send("stop", target: config.id.uuidString, oneTimePassword: oneTimePassword)
+            } else if let password = oneTimePassword {
+                send("start", target: config.id.uuidString, oneTimePassword: password)
+            } else if let password = sshPasswords[config.id] {
+                sshKeychainAttempted.insert(config.id)
+                send("start", target: config.id.uuidString, oneTimePassword: password)
+            } else if let password = MTunlKeychain.loadPassword(for: config) {
+                sshPasswords[config.id] = password
+                sshKeychainAttempted.insert(config.id)
+                send("start", target: config.id.uuidString, oneTimePassword: password)
+            } else {
+                send("start", target: config.id.uuidString, oneTimePassword: oneTimePassword)
+            }
         }
     }
 
@@ -287,6 +323,8 @@ final class TunnelModel: ObservableObject {
 
     func delete(_ config: TunnelConfig) {
         p2pKeys[config.id] = nil
+        sshPasswords[config.id] = nil
+        sshKeychainAttempted.remove(config.id)
         save(configs.filter { $0.id != config.id })
     }
 
