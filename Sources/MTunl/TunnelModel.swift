@@ -96,7 +96,8 @@ final class TunnelModel: ObservableObject {
     func refresh() async {
         let client = self.client
         let response = await Task.detached { try? client.send(ControlRequest(command: "status"), timeout: 3) }.value
-        guard let response, response.success, let list = response.statuses else {
+        guard let response, response.protocolVersion == ControlProtocol.version,
+              response.success, let list = response.statuses else {
             if daemonRunning { daemonRunning = false }
             ensureDaemon()
             return
@@ -148,13 +149,13 @@ final class TunnelModel: ObservableObject {
         defer { requestAlertOpen = false }
         let alert = NSAlert()
         alert.messageText = "目标 SSH 需要登录密码"
-        alert.informativeText = "\(status.name) 的密钥认证未通过，服务器支持密码登录。密码仅保存在内存中，停止或认证失败后清除。"
+        alert.informativeText = "\(status.name) 需要服务器的 SSH 登录密码，不是 macOS 钥匙串密码。不勾选保存时，本次密码只保存在内存中。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         let saveCheckbox = NSButton(
             checkboxWithTitle: "保存到钥匙串，以后自动认证",
             target: nil, action: nil
         )
-        saveCheckbox.state = config(for: status.id).map { MTunlKeychain.hasPassword(for: $0) } == true ? .on : .off
+        saveCheckbox.state = .off
         let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 280, height: 56))
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -195,6 +196,12 @@ final class TunnelModel: ObservableObject {
 
     func toggle(_ config: TunnelConfig, oneTimePassword: String? = nil) {
         if config.kind == .p2p, !isActive(config) {
+            guard daemonRunning else {
+                errorMessage = "守护进程正在启动或升级，请稍后再试。"
+                ensureDaemon()
+                return
+            }
+            errorMessage = nil
             if let key = p2pKeys[config.id] {
                 send("start", target: config.id.uuidString, p2pPreSharedKey: key)
             } else if let key = promptP2PKey(for: config) {
@@ -269,7 +276,10 @@ final class TunnelModel: ObservableObject {
         return true
     }
 
-    func upsert(_ config: TunnelConfig) -> Bool {
+    func upsert(_ config: TunnelConfig, p2pPreSharedKey: String? = nil) -> Bool {
+        if config.kind == .p2p, let p2pPreSharedKey, !p2pPreSharedKey.isEmpty {
+            p2pKeys[config.id] = p2pPreSharedKey
+        }
         var list = configs
         if let index = list.firstIndex(where: { $0.id == config.id }) { list[index] = config } else { list.append(config) }
         return save(list)

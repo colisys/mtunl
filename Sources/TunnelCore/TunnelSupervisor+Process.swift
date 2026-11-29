@@ -19,6 +19,10 @@ extension TunnelSupervisor {
 
     func stopLocked(_ entry: Entry) {
         entry.outage = false
+        if entry.state == .failed {
+            entry.state = .stopped
+            entry.message = nil
+        }
         entry.desired = false
         entry.oneTimePassword = nil
         entry.p2pPreSharedKey = nil
@@ -79,19 +83,13 @@ extension TunnelSupervisor {
         guard entry.config.kind == .p2p,
               let key = entry.p2pPreSharedKey,
               entry.p2pProcess == nil else { return }
-        guard FileManager.default.isExecutableFile(atPath: p2pBridgePath) else {
-            entry.message = "找不到 mtunl-p2p-bridge，请重新构建完整应用"
-            return
-        }
         let config = entry.config
         let process = Process()
         process.executableURL = URL(fileURLWithPath: p2pBridgePath)
-        let masterIP = config.p2pMasterIP ?? (config.p2pRole == .master ? config.p2pVirtualIP : "10.0.0.1")
         process.arguments = [
             "--mode", config.p2pRole == .master ? "master" : "peer",
             "--local", "127.0.0.1:\(config.listenPort)",
             "--ip", config.p2pVirtualIP,
-            "--master", masterIP,
         ]
         let keyPipe = Pipe()
         process.standardInput = keyPipe
@@ -105,58 +103,92 @@ extension TunnelSupervisor {
         process.standardOutput = FileHandle.nullDevice
         let errorPipe = Pipe()
         process.standardError = errorPipe
-        process.standardError = errorPipe
         entry.p2pGeneration += 1
         let generation = entry.p2pGeneration
-        errorPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil }
-            else {
-                let text = String(decoding: data, as: UTF8.self)
+        entry.p2pProcess = process
+        let handle = errorPipe.fileHandleForReading
+        // Serialize reading and enqueueing events, including the final drain on exit.
+        let reader = DispatchQueue(label: "mtunl.p2p.events")
+        handle.readabilityHandler = { [weak self, weak entry] handle in
+            reader.sync {
+                let data = Self.drainStderr(handle)
+                guard !data.isEmpty else { return }
                 self?.queue.async {
-                    guard entry.p2pGeneration == generation,
-                          entry.p2pProcess === process else { return }
-                    for line in text.split(whereSeparator: \.isNewline) {
-                        let value = String(line)
-                        if value == "MTUNL_P2P_READY" {
-                            entry.p2pReady = true
-                            if entry.sshReady { entry.running() }
-                        } else if value == "MTUNL_P2P_AUTH_FAILED" {
-                            entry.desired = false
-                            entry.relaunchNow = false
-                            entry.state = .failed
-                            entry.message = "P2P 预共享密钥校验失败"
-                            self?.terminateP2P(entry)
-                            self?.terminate(entry)
-                        } else if value.hasPrefix("MTUNL_P2P_"), !value.isEmpty {
-                            entry.message = String(value.dropFirst("MTUNL_P2P_".count).prefix(300))
-                        }
-                    }
+                    guard let entry, entry.p2pGeneration == generation,
+                          entry.desired, !entry.stopping else { return }
+                    Self.appendP2P(data, to: entry)
                 }
             }
         }
-        process.terminationHandler = { [weak self] finished in
-            self?.queue.async {
-                guard entry.p2pGeneration == generation,
-                      entry.p2pProcess === process else { return }
-                entry.p2pProcess = nil
-                if entry.desired, !entry.stopping,
-                   finished.terminationStatus != 0 {
-                    entry.desired = false
-                    entry.relaunchNow = false
-                    entry.state = .failed
-                    entry.message = "P2P 虚拟网卡或预共享密钥校验失败"
-                    self?.terminate(entry)
+        process.terminationHandler = { [weak self, weak entry] finished in
+            handle.readabilityHandler = nil
+            reader.sync {
+                let data = Self.drainStderr(handle)
+                self?.queue.async {
+                    guard let self, let entry, entry.p2pGeneration == generation else { return }
+                    entry.p2pProcess = nil
+                    guard entry.desired, !entry.stopping else { return }
+                    Self.appendP2P(data, to: entry)
+                    self.failP2P(entry, reason: entry.p2pFailure
+                        ?? "P2P 网桥意外退出（代码 \(finished.terminationStatus)）")
                 }
             }
         }
         do {
             try process.run()
             keyPipe.fileHandleForReading.closeFile()
-            entry.p2pProcess = process
         } catch {
-            entry.message = "无法启动 P2P 虚拟网卡：\(error.localizedDescription)"
+            handle.readabilityHandler = nil
+            entry.p2pProcess = nil
+            failP2P(entry, reason: "无法启动 P2P 虚拟网卡：\(error.localizedDescription)")
         }
+    }
+
+    private func failP2P(_ entry: Entry, reason: String) {
+        entry.desired = false
+        entry.relaunchNow = false
+        entry.p2pPreSharedKey = nil
+        entry.oneTimePassword = nil
+        entry.state = .failed
+        entry.message = reason
+        terminate(entry)
+    }
+
+    private static func appendP2P(_ data: Data, to entry: Entry) {
+        entry.p2pEventBuffer.append(data)
+        while let newline = entry.p2pEventBuffer.firstIndex(of: 10) {
+            let event = String(decoding: entry.p2pEventBuffer.prefix(upTo: newline), as: UTF8.self)
+            entry.p2pEventBuffer.removeSubrange(...newline)
+            switch event {
+            case "MTUNL_P2P_LISTENING":
+                guard entry.sshReady, !entry.p2pReady else { continue }
+                entry.state = .awaitingPeer
+                entry.message = "房间已启动，等待加入者…"
+            case "MTUNL_P2P_AWAITING_MASTER":
+                guard entry.sshReady, !entry.p2pReady else { continue }
+                entry.state = .awaitingPeer
+                entry.message = "尚未收到房主响应，请确认房间已启动，且 SSH 服务器与中继端口一致。"
+            case "MTUNL_P2P_READY":
+                entry.p2pReady = true
+                entry.message = nil
+                if entry.sshReady { entry.running() }
+            case "MTUNL_P2P_AUTH_FAILED":
+                if entry.config.p2pRole == .master {
+                    entry.message = "加入者未通过身份校验，请核对预共享密钥后重试。"
+                } else {
+                    entry.p2pFailure = "P2P 预共享密钥校验失败"
+                }
+            case "MTUNL_P2P_UTUN_PERMISSION_DENIED":
+                entry.p2pFailure = "无法创建或配置虚拟网卡，请确认已允许 macOS 管理员授权"
+            case "MTUNL_P2P_UTUN_UNAVAILABLE": entry.p2pFailure = "无法创建 macOS 虚拟网卡"
+            case "MTUNL_P2P_LISTEN_FAILED": entry.p2pFailure = "无法监听 P2P 本地桥接端口，请检查端口占用"
+            case "MTUNL_P2P_INVALID_ARGUMENTS": entry.p2pFailure = "P2P 网桥配置无效，请检查虚拟 IP 和端口"
+            case "MTUNL_P2P_INVALID_PSK", "MTUNL_P2P_INVALID_PSK_FRAME":
+                entry.p2pFailure = "P2P 网桥没有收到有效的预共享密钥，请重试"
+            default: break // Do not expose arbitrary helper output.
+            }
+        }
+        if entry.p2pEventBuffer.count > 4096 { entry.p2pEventBuffer.removeAll() }
     }
 
     private func cancelTimers(_ entry: Entry) {
@@ -196,6 +228,9 @@ extension TunnelSupervisor {
         entry.eventBuffer.removeAll()
         entry.sshReady = false
         entry.p2pReady = false
+
+        entry.p2pEventBuffer.removeAll()
+        entry.p2pFailure = nil
         entry.connectionError = nil
         entry.hostKeyEvent = nil
         let command: ToolCommand
@@ -209,6 +244,9 @@ extension TunnelSupervisor {
             if useBridge && !FileManager.default.isExecutableFile(atPath: bridgePath) {
                 throw CommandBuilderError.toolNotFound("mtunl-ssh-bridge（请重新构建完整应用）")
             }
+            if entry.config.kind == .p2p && !FileManager.default.isExecutableFile(atPath: p2pBridgePath) {
+                throw CommandBuilderError.toolNotFound("mtunl-p2p-bridge（请重新构建完整应用）")
+            }
             if let password = entry.oneTimePassword {
                 let bytes = Array(password.utf8)
                 guard !bytes.isEmpty, bytes.count <= 1023, bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
@@ -221,6 +259,7 @@ extension TunnelSupervisor {
             // Configuration or a missing tool: retrying cannot help.
             entry.desired = false
             entry.oneTimePassword = nil
+            entry.p2pPreSharedKey = nil
             entry.state = .failed
             entry.message = error.localizedDescription
             return
@@ -277,7 +316,12 @@ extension TunnelSupervisor {
                 handle.readabilityHandler = nil
             } else {
                 self?.queue.async {
-                    if entry.generation == generation { Self.append(data, to: entry) }
+                    guard entry.generation == generation else { return }
+                    let hadAuthenticated = entry.sshReady
+                    Self.append(data, to: entry)
+                    if !hadAuthenticated, entry.sshReady {
+                        self?.launchP2PBridge(entry)
+                    }
                 }
             }
             entry.pendingEventReads.leave()
@@ -291,7 +335,6 @@ extension TunnelSupervisor {
         do {
             try process.run()
             secretPipe?.fileHandleForReading.closeFile()
-            launchP2PBridge(entry)
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
             return scheduleRetry(entry, reason: "无法启动：\(error.localizedDescription)")
@@ -303,7 +346,10 @@ extension TunnelSupervisor {
         entry.message = nil
         entry.startedAt = Date()
         entry.log.removeAll()
-        if !useBridge {
+        if !useBridge && config.kind == .p2p {
+            entry.sshReady = true
+            launchP2PBridge(entry)
+        } else if !useBridge {
             // Relay/test commands have no SSH authentication events.
             entry.runningTimer = makeTimer(after: stableAfter) { [weak entry] in
                 guard let entry, entry.generation == generation, entry.process != nil, !entry.stopping else { return }
@@ -381,6 +427,7 @@ extension TunnelSupervisor {
             return
         }
         guard entry.desired else {
+            if entry.state == .failed { return }
             entry.state = .stopped
             entry.message = nil
             return
@@ -409,9 +456,8 @@ extension TunnelSupervisor {
             return
         }
         if entry.usesBridge && status == 79 && !signaled && entry.oneTimePassword == nil && entry.sshTarget != nil {
-            // Auto-fill from the keychain when a password is stored for this
-            // server. A wrong stored password falls into the auth-failure
-            // branch below, so this cannot loop.
+            // Auto-fill only if the keychain already permits this daemon to read the item.
+            // A locked keychain or a denied item falls back to the SSH password request.
             if let stored = MTunlKeychain.loadPassword(for: entry.config) {
                 entry.oneTimePassword = stored
                 entry.passwordRequestID = nil
@@ -457,13 +503,20 @@ extension TunnelSupervisor {
         guard let handle = entry.errorPipe?.fileHandleForReading else { return }
         handle.readabilityHandler = nil
         guard entry.usesBridge else { return }
+        append(drainStderr(handle), to: entry)
+    }
+
+    private static func drainStderr(_ handle: FileHandle) -> Data {
         let fd = handle.fileDescriptor
-        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return Data() }
+        var data = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let count = read(fd, &chunk, chunk.count)
-            guard count > 0 else { break }
-            append(Data(chunk.prefix(count)), to: entry)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return data }
+            data.append(contentsOf: chunk.prefix(count))
         }
     }
 

@@ -11,9 +11,9 @@ final class SupervisorTests: XCTestCase {
         backoff: Backoff = Backoff(base: 0.1, cap: 0.2, healthyUptime: 60),
         portInUse: @escaping @Sendable (String, Int) -> Bool = { _, _ in false }
     ) -> TunnelSupervisor {
-        TunnelSupervisor(backoff: backoff, stableAfter: 0.2, portInUse: portInUse) { _ in
+        TunnelSupervisor(backoff: backoff, stableAfter: 0.2, portInUse: portInUse, resolver: { _ in
             ToolCommand(executable: executable, arguments: arguments)
-        }
+        })
     }
 
     private func wait(_ timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
@@ -35,6 +35,68 @@ final class SupervisorTests: XCTestCase {
         sup.stop(item.id)
         XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
         XCTAssertNil(sup.statuses().first?.pid)
+    }
+
+    private func withP2PMaster(_ script: String, test: (TunnelSupervisor, TunnelConfig) throws -> Void) throws {
+        let sshBridge = FileManager.default.temporaryDirectory.appendingPathComponent("mtunl-p2p-ssh-\(UUID().uuidString)")
+        let p2pBridge = FileManager.default.temporaryDirectory.appendingPathComponent("mtunl-p2p-native-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: sshBridge); try? FileManager.default.removeItem(at: p2pBridge) }
+        try Data("#!/bin/sh\nprintf 'MTUNL_AUTHENTICATED\\n' >&2\nexec /bin/sleep 30\n".utf8).write(to: sshBridge)
+        try Data(("#!/bin/sh\n" + script).utf8).write(to: p2pBridge)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sshBridge.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: p2pBridge.path)
+
+        var config = TunnelConfig(name: "p2p", kind: .p2p, host: "example.com",
+                                  bindAddress: "127.0.0.1", listenPort: 6567,
+                                  targetHost: "127.0.0.1", targetPort: 36272,
+                                  p2pRole: .master, p2pVirtualIP: "10.0.0.2",
+                                  p2pMasterIP: "10.0.0.2")
+        config.autoStart = true // Previously saved P2P configurations could carry this flag.
+        let sup = TunnelSupervisor(backoff: Backoff(base: 0.02, cap: 0.02), stableAfter: 0.02,
+                                   portInUse: { _, _ in false }, bridgePath: sshBridge.path,
+                                   p2pBridgePath: p2pBridge.path)
+        defer { sup.shutdown() }
+        sup.apply([config])
+        try test(sup, config)
+    }
+
+    func testP2PStartUsesSessionKeyAndReachesRunning() throws {
+        try withP2PMaster("""
+            printf 'MTUNL_P2P_LISTENING\\n' >&2
+            /bin/sleep 1
+            printf 'MTUNL_P2P_READY\\n' >&2
+            exec /bin/sleep 30
+            """) { sup, config in
+            sup.startAutoStart()
+            XCTAssertEqual(sup.statuses().first?.state, .stopped)
+            sup.start(config.id, p2pPreSharedKey: "room-secret")
+            XCTAssertTrue(wait {
+                sup.statuses().first.map {
+                    $0.state == .awaitingPeer && $0.message == "房间已启动，等待加入者…"
+                } ?? false
+            })
+            XCTAssertTrue(wait { sup.statuses().first?.state == .running })
+            XCTAssertEqual(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey }, "room-secret")
+            sup.stop(config.id)
+            XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
+            XCTAssertNil(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey })
+        }
+    }
+
+    func testP2PBridgeFailureRemainsVisibleAfterSSHStops() throws {
+        try withP2PMaster("""
+            printf 'MTUNL_P2P_UTUN_' >&2
+            /bin/sleep 0.05
+            printf 'PERMISSION_DENIED\\n' >&2
+            exit 1
+            """) { sup, config in
+            sup.start(config.id, p2pPreSharedKey: "room-secret")
+            XCTAssertTrue(wait {
+                sup.statuses().first.map { $0.state == .failed && $0.pid == nil } ?? false
+            })
+            XCTAssertTrue(sup.statuses().first?.message?.contains("管理员授权") == true)
+            XCTAssertNil(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey })
+        }
     }
 
     func testCrashingProcessIsRetriedWithWaitingState() {
@@ -78,9 +140,9 @@ final class SupervisorTests: XCTestCase {
     }
 
     func testResolverFailureIsFailedAndNotRetried() {
-        let sup = TunnelSupervisor(backoff: Backoff(base: 0.1, cap: 0.2)) { _ in
+        let sup = TunnelSupervisor(backoff: Backoff(base: 0.1, cap: 0.2), resolver: { _ in
             throw CommandBuilderError.toolNotFound("socat")
-        }
+        })
         let item = config("a")
         sup.apply([item])
         sup.start(item.id)

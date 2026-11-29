@@ -5,7 +5,7 @@ import TunnelCore
 /// never turns into a bogus number; `validate()` has the final say on save.
 struct TunnelEditor: View {
     let isNew: Bool
-    let save: (TunnelConfig) -> Void
+    let save: (TunnelConfig, String?) -> Void
     let cancel: () -> Void
 
     @State private var config: TunnelConfig
@@ -17,9 +17,10 @@ struct TunnelEditor: View {
     @State private var jump: String
     @State private var p2pVirtualIP: String
     @State private var p2pMasterIP: String
+    @State private var p2pKey: String
     @State private var error: String?
 
-    init(initial: TunnelConfig, isNew: Bool, save: @escaping (TunnelConfig) -> Void, cancel: @escaping () -> Void) {
+    init(initial: TunnelConfig, isNew: Bool, save: @escaping (TunnelConfig, String?) -> Void, cancel: @escaping () -> Void) {
         self.isNew = isNew
         self.save = save
         self.cancel = cancel
@@ -32,6 +33,7 @@ struct TunnelEditor: View {
         _jump = State(initialValue: initial.jumpHost ?? "")
         _p2pVirtualIP = State(initialValue: initial.p2pVirtualIP)
         _p2pMasterIP = State(initialValue: initial.p2pMasterIP ?? "")
+        _p2pKey = State(initialValue: "")
     }
 
     private var listenLabel: String {
@@ -114,6 +116,11 @@ struct TunnelEditor: View {
                 }
                 .controlSize(.small)
                 .pickerStyle(.segmented)
+                SecureField("预共享密钥（房主和加入者必须相同）", text: $p2pKey)
+                    .textFieldStyle(.roundedBorder).controlSize(.small)
+                Text("密钥仅保存在本次应用进程内存，不写入配置文件或命令行；关闭应用后需要重新输入。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     TextField("我的虚拟 IP", text: $p2pVirtualIP)
                         .textFieldStyle(.roundedBorder)
@@ -148,8 +155,10 @@ struct TunnelEditor: View {
                 .controlSize(.small)
             }
 
-            Toggle("守护进程启动时自动开启", isOn: $config.autoStart)
-                .toggleStyle(.checkbox).controlSize(.small)
+            if config.kind != .p2p {
+                Toggle("守护进程启动时自动开启", isOn: $config.autoStart)
+                    .toggleStyle(.checkbox).controlSize(.small)
+            }
 
             if config.exposesToNetwork {
                 Label("非回环地址会让局域网其他设备访问这个端口", systemImage: "exclamationmark.triangle.fill")
@@ -189,6 +198,7 @@ struct TunnelEditor: View {
         result.listenPort = port(listenPort)
         result.targetPort = config.kind.needsTarget || config.kind == .p2p ? port(targetPort) : 0
         if config.kind == .p2p {
+            result.autoStart = false
             result.bindAddress = TunnelConfig.loopback
             result.targetHost = TunnelConfig.loopback
             result.p2pVirtualIP = p2pVirtualIP.trimmingCharacters(in: .whitespaces)
@@ -219,8 +229,16 @@ struct TunnelEditor: View {
         guard let built = build() else { return }
         do {
             try built.validate()
+            if built.kind == .p2p {
+                let bytes = Array(p2pKey.utf8)
+                guard !bytes.isEmpty, bytes.count <= 1023,
+                      bytes.allSatisfy({ $0 >= 32 && $0 != 127 }) else {
+                    error = "P2P 预共享密钥不能为空，且必须为 1–1023 字节且不能含控制字符"
+                    return
+                }
+            }
             error = nil
-            save(built)
+            save(built, built.kind == .p2p ? p2pKey : nil)
         } catch {
             self.error = error.localizedDescription
         }

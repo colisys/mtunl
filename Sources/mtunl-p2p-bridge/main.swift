@@ -20,7 +20,7 @@ private enum P2PBridgeError: LocalizedError {
 }
 
 private func fail(_ message: String) -> Never {
-    FileHandle.standardError.write(Data(("MTUNL_P2P_" + message).utf8))
+    FileHandle.standardError.write(Data(("MTUNL_P2P_" + message + "\n").utf8))
     exit(1)
 }
 
@@ -44,7 +44,7 @@ private func readFrame(_ fd: Int32) -> Data? {
         if n <= 0 { return nil }
         received += n
     }
-    let length = lengthBytes.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+    let length = lengthBytes.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
     guard length > 0, length <= 65535 else { return nil }
     var payload = [UInt8](repeating: 0, count: Int(length))
     received = 0
@@ -106,7 +106,7 @@ private func hmacHex(_ key: Data, _ data: Data) -> Data {
     Data(HMAC<SHA256>.authenticationCode(for: data, using: psk(key)))
 }
 
-private func authenticate(_ socket: Int32, mode: String, key: Data) -> Bool {
+private func authenticate(_ socket: Int32, mode: String, key: Data, initialNonce: Data? = nil) -> Bool {
     if mode == "master" {
         var nonce = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return false }
@@ -118,7 +118,7 @@ private func authenticate(_ socket: Int32, mode: String, key: Data) -> Bool {
         let proofM = hmacHex(key, nonceP + nonceM)
         return sendAll(socket, proofM)
     } else {
-        guard let nonceM = receiveExact(socket, count: 32) else { return false }
+        guard let nonceM = initialNonce else { return false }
         var nonce = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return false }
         let nonceP = Data(nonce)
@@ -166,7 +166,7 @@ private func connectSocket(port: UInt16) -> Int32? {
     return nil
 }
 
-private func openUTun() -> (fd: Int32, name: String)? {
+func openUTun() -> (fd: Int32, name: String)? {
     let fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL)
     guard fd >= 0 else { return nil }
 
@@ -198,30 +198,17 @@ private func openUTun() -> (fd: Int32, name: String)? {
     var length = socklen_t(ifname.count)
     guard getsockopt(fd, SYSPROTO_CONTROL, 2, &ifname, &length) == 0 else { close(fd); return nil }
     let interfaceName = String(cString: ifname)
-    guard interfaceName.hasPrefix("utun") else { close(fd); return nil }
+    guard interfaceName.hasPrefix("utun"), let unit = UInt32(interfaceName.dropFirst(4)),
+              interfaceName == "utun\(unit)" else { close(fd); return nil }
     return (fd, interfaceName)
 }
 
-private func configureInterface(_ interface: String, ip: String) -> Bool {
-    func run(_ executable: String, _ arguments: [String]) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do { try process.run(); process.waitUntilExit(); return process.terminationStatus == 0 }
-        catch { return false }
+func isAddressInTen(_ address: String) -> Bool {
+    let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+    return parts.count == 4 && parts.first == "10" && parts.allSatisfy {
+        guard let octet = UInt8($0) else { return false }
+        return String(octet) == $0
     }
-
-    if run("/sbin/ifconfig", [interface, "inet", ip, "netmask", "255.0.0.0", "up"]) { return true }
-
-    let script = "do shell script \"/sbin/ifconfig \(interface) inet \(ip) netmask 255.0.0.0 up\" with administrator privileges"
-    return run("/usr/bin/osascript", ["-e", script])
-}
-
-private func isAddressInTen(_ address: String) -> Bool {
-    let parts = address.split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
-    return parts.count == 4 && parts[0] == 10 && parts[1...3].allSatisfy({ (0...255).contains($0) })
 }
 
 private func relay(_ tcp: Int32, _ utun: Int32) {
@@ -265,6 +252,9 @@ private func relay(_ tcp: Int32, _ utun: Int32) {
 }
 
 let args = CommandLine.arguments
+if args.dropFirst().first == "--utun-worker" { exit(runUTunWorker(args) ? 0 : 1) }
+guard getuid() != 0, geteuid() == getuid() else { fail("UNPRIVILEGED_BRIDGE_REQUIRED") }
+signal(SIGPIPE, SIG_IGN)
 func option(_ name: String) -> String? {
     guard let index = args.firstIndex(of: name), args.indices.contains(index + 1) else { return nil }
     return args[index + 1]
@@ -277,22 +267,18 @@ guard let mode = option("--mode"), (mode == "master" || mode == "peer"),
 let keyFrame = readExact(.standardInput, count: 4)
 guard let keyFrame,
       keyFrame.count == 4 else { fail("INVALID_PSK_FRAME") }
-let keyLength = keyFrame.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
+let keyLength = keyFrame.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
 guard keyLength > 0, keyLength <= 1023,
       let key = readExact(.standardInput, count: Int(keyLength)) else { fail("INVALID_PSK") }
 
-let utun: (fd: Int32, name: String)
-if let opened = openUTun() { utun = opened } else { fail("UTUN_UNAVAILABLE") }
-guard configureInterface(utun.name, ip: virtualIP) else {
-    close(utun.fd)
-    fail("UTUN_PERMISSION_DENIED")
-}
+guard let utun = authorizedUTun(ip: virtualIP) else { fail("UTUN_PERMISSION_DENIED") }
 
 if mode == "master" {
     guard let listener = listenSocket(port: localAddress.port) else {
-        close(utun.fd)
+        close(utun)
         fail("LISTEN_FAILED")
     }
+    FileHandle.standardError.write(Data("MTUNL_P2P_LISTENING\n".utf8))
     while true {
         var address = sockaddr()
         var length = socklen_t(MemoryLayout<sockaddr>.size)
@@ -304,7 +290,7 @@ if mode == "master" {
         if tcp < 0 { continue }
         if authenticate(tcp, mode: mode, key: key) {
             FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
-            relay(tcp, utun.fd)
+            relay(tcp, utun)
         } else {
             FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
             close(tcp)
@@ -313,11 +299,25 @@ if mode == "master" {
         close(tcp)
     }
 } else {
+    FileHandle.standardError.write(Data("MTUNL_P2P_AWAITING_MASTER\n".utf8))
     while true {
         if let tcp = connectSocket(port: localAddress.port) {
-            if authenticate(tcp, mode: mode, key: key) {
+            // A local SSH forward can accept before its remote target exists.
+            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            let timeSize = socklen_t(MemoryLayout<timeval>.size)
+            guard setsockopt(tcp, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeSize) == 0,
+                  let nonce = receiveExact(tcp, count: 32) else {
+                close(tcp)
+                Thread.sleep(forTimeInterval: 1)
+                continue
+            }
+            if authenticate(tcp, mode: mode, key: key, initialNonce: nonce) {
+                timeout.tv_sec = 0
+                guard setsockopt(tcp, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeSize) == 0 else {
+                    close(tcp); fail("SOCKET_FAILED")
+                }
                 FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
-                relay(tcp, utun.fd)
+                relay(tcp, utun)
             } else {
                 FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
                 close(tcp)

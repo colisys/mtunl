@@ -49,6 +49,7 @@ extension TunnelConfig {
             throw TunnelValidationError("socat 中继暂不支持 IPv6 地址")
         }
         if kind == .p2p {
+
             guard ["127.0.0.1", "localhost", "::1"].contains(bindAddress.lowercased()) else {
                 throw TunnelValidationError("P2P 本地桥接地址必须是回环地址")
             }

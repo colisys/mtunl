@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 /// Keychain-backed credential storage for MTunl SSH connections to
@@ -38,25 +39,33 @@ public enum MTunlKeychain {
         return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
     }
 
+    /// Automatic lookups must not unlock the login keychain or request item access.
     public static func loadPassword(for config: TunnelConfig) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account(for: config),
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var query = lookup(for: config)
+        query[kSecReturnData as String] = true
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let password = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return password
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     public static func hasPassword(for config: TunnelConfig) -> Bool {
-        loadPassword(for: config) != nil
+        var query = lookup(for: config)
+        query[kSecReturnAttributes as String] = true
+        var item: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+    }
+
+    private static func lookup(for config: TunnelConfig) -> [String: Any] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account(for: config),
+            kSecUseAuthenticationContext as String: context,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
     }
 
     public static func deletePassword(for config: TunnelConfig) -> Bool {

@@ -13,6 +13,16 @@ final class PasswordSessionTests: XCTestCase {
         XCTAssertEqual(hostDecoded.hostKeyRequestID, hostRequest.hostKeyRequestID)
     }
 
+    func testP2PStartRequestKeepsPreSharedKeyOutOfCommandArgumentFields() throws {
+        let key = "room-secret"
+        let request = ControlRequest(command: "start", target: "p2p", p2pPreSharedKey: key)
+        XCTAssertEqual(request.command, "startSession")
+        XCTAssertEqual(request.p2pPreSharedKey, key)
+        let decoded = try JSONDecoder().decode(ControlRequest.self, from: JSONEncoder().encode(request))
+        XCTAssertEqual(decoded.p2pPreSharedKey, key)
+        XCTAssertEqual(ControlRequest(command: "start").command, "start")
+    }
+
     func testHostKeyEventParsesOnlyWellFormedFingerprint() {
         let line = "MTUNL_HOSTKEY [example.com]:2222 SHA256:AbCdEf0123456789+/"
         let key = SSHHostKey(event: line)

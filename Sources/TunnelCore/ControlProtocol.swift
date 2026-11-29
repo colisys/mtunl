@@ -1,13 +1,14 @@
 import Foundation
 
 public enum ControlProtocol {
-    // Mihomo rules, host-key trust, and bridge error summaries require the updated daemon/helper pair.
-    public static let version = 5
+    // Replace older daemons that can prompt for Keychain access at startup.
+    public static let version = 8
 }
 
 public enum TunnelState: String, Codable, Sendable {
     case stopped
     case starting
+    case awaitingPeer
     case running
     /// Exited unexpectedly; a retry is scheduled.
     case waiting

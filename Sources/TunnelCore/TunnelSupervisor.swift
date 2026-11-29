@@ -72,6 +72,8 @@ public final class TunnelSupervisor: @unchecked Sendable {
         var p2pGeneration = 0
         var sshReady = false
         var p2pReady = false
+        var p2pEventBuffer = Data()
+        var p2pFailure: String?
         var sshTarget: SSHTarget? // identity the bridge last saw; binds any password to that target
         var passwordRequestID: UUID?
         var hostKeyRequest: HostKeyChallenge?
@@ -152,7 +154,11 @@ public final class TunnelSupervisor: @unchecked Sendable {
     }
 
     public func startAutoStart() {
-        queue.sync { for entry in orderedEntries where entry.config.autoStart { startLocked(entry) } }
+        queue.sync {
+            for entry in orderedEntries where entry.config.autoStart && entry.config.kind != .p2p {
+                startLocked(entry)
+            }
+        }
     }
 
     public func start(_ id: UUID) { queue.sync { entries[id].map(startLocked) } }

@@ -16,8 +16,8 @@ struct TunnelMenuView: View {
                 TunnelEditor(
                     initial: config,
                     isNew: !model.configs.contains(where: { $0.id == config.id }),
-                    save: { updated in
-                        if model.upsert(updated) { editing = nil }
+                    save: { updated, p2pKey in
+                        if model.upsert(updated, p2pPreSharedKey: p2pKey) { editing = nil }
                     },
                     cancel: { editing = nil }
                 )
@@ -126,7 +126,7 @@ private struct TunnelRow: View {
     private var color: Color {
         switch status?.state {
         case .running: return .green
-        case .starting, .waiting: return .orange
+        case .starting, .awaitingPeer, .waiting: return .orange
         case .failed: return .red
         default: return .secondary
         }
@@ -137,6 +137,7 @@ private struct TunnelRow: View {
         switch status.state {
         case .stopped: return "已停止"
         case .starting: return "连接中…"
+        case .awaitingPeer: return config.p2pRole == .master ? "等待加入者" : "等待房主"
         case .running: return "运行中"
         case .waiting: return "重试中" + (status.retryIn.map { "（\($0) 秒）" } ?? "")
         case .failed: return "失败"

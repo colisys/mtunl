@@ -56,8 +56,11 @@ final class ValidationTests: XCTestCase {
         master.p2pVirtualIP = "10.0.0.1"
         master.p2pMasterIP = "10.0.0.1"
         try master.validate()
+        master.autoStart = true // Legacy configs must still allow manual startup.
+        try master.validate()
 
         var peer = master
+        peer.autoStart = false
         peer.p2pRole = .peer
         peer.p2pVirtualIP = "10.0.0.2"
         peer.p2pMasterIP = "10.0.0.1"
