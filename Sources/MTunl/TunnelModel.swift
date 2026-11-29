@@ -272,15 +272,27 @@ final class TunnelModel: ObservableObject {
         return key
     }
 
+    func banP2PPeer(_ config: TunnelConfig, virtualIP: String) {
+        guard config.p2pRole == .master,
+              !config.p2pBannedPeers.contains(virtualIP) else { return }
+        var updated = config
+        updated.p2pBannedPeers.append(virtualIP)
+        var list = configs
+        if let index = list.firstIndex(where: { $0.id == config.id }) { list[index] = updated }
+        _ = save(list)
+        send("banP2PPeer", target: config.id.uuidString, p2pVirtualIP: virtualIP)
+    }
+
     func send(_ command: String, target: String? = nil, oneTimePassword: String? = nil,
               passwordRequestID: UUID? = nil, hostKeyRequestID: UUID? = nil,
-              p2pPreSharedKey: String? = nil) {
+              p2pPreSharedKey: String? = nil, p2pVirtualIP: String? = nil) {
         let client = self.client
         Task {
             let result = await Task.detached {
                 Result { try client.send(ControlRequest(command: command, target: target, oneTimePassword: oneTimePassword,
                                                         passwordRequestID: passwordRequestID, hostKeyRequestID: hostKeyRequestID,
-                                                        p2pPreSharedKey: p2pPreSharedKey)) }
+                                                        p2pPreSharedKey: p2pPreSharedKey,
+                                                        p2pVirtualIP: p2pVirtualIP)) }
             }.value
             switch result {
             case .success(let response):

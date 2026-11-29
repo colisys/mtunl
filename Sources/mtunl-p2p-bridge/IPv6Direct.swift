@@ -138,9 +138,8 @@ final class IPv6Direct: @unchecked Sendable {
     deinit { close(fd) }
 
     private func report(_ endpoint: Endpoint?) {
-        if (active == nil) != (endpoint == nil) {
-            let event = endpoint == nil ? "MTUNL_P2P_RELAY\n" : "MTUNL_P2P_DIRECT\n"
-            FileHandle.standardError.write(Data(event.utf8))
+        if endpoint != nil, active == nil {
+            FileHandle.standardError.write(Data("MTUNL_P2P_DIRECT6\n".utf8))
         }
         active = endpoint
     }

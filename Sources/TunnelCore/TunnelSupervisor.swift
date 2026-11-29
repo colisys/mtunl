@@ -73,6 +73,9 @@ public final class TunnelSupervisor: @unchecked Sendable {
         var sshReady = false
         var p2pReady = false
         var p2pTransport: P2PTransport?
+        var p2pPeers: [P2PPeerStatus] = []
+        var activeP2PPeer: String?
+        var bannedP2PPeers: Set<String> = []
         var p2pEventBuffer = Data()
         var p2pFailure: String?
         var sshTarget: SSHTarget? // identity the bridge last saw; binds any password to that target
@@ -143,9 +146,11 @@ public final class TunnelSupervisor: @unchecked Sendable {
                     entry.hostKeyEvent = nil
                     entry.acceptedHostKeys.removeAll()
                     entry.config = config
+                    entry.bannedP2PPeers = Set(config.p2pBannedPeers)
                     if entry.desired { restartLocked(entry) }
                 } else {
                     let entry = Entry(config: config)
+                    entry.bannedP2PPeers = Set(config.p2pBannedPeers)
                     entry.notify = notify
                     entries[config.id] = entry
                 }
@@ -222,6 +227,23 @@ public final class TunnelSupervisor: @unchecked Sendable {
         }
     }
 
+    public func banP2PPeer(_ id: UUID, virtualIP: String) -> Bool {
+        queue.sync {
+            guard let entry = entries[id], entry.config.kind == .p2p,
+                  virtualIP != entry.config.p2pVirtualIP,
+                  entry.config.p2pBannedPeers.contains(virtualIP) == false else { return false }
+            entry.bannedP2PPeers.insert(virtualIP)
+            entry.config.p2pBannedPeers.append(virtualIP)
+            if entry.activeP2PPeer == virtualIP {
+                entry.activeP2PPeer = nil
+                terminateP2P(entry)
+                if entry.desired { launchP2PBridge(entry) }
+            }
+            entry.p2pPeers.removeAll { $0.virtualIP == virtualIP }
+            return true
+        }
+    }
+
     public func stop(_ id: UUID) { queue.sync { entries[id].map(stopLocked) } }
     public func restart(_ id: UUID) { queue.sync { entries[id].map(restartLocked) } }
     public func startAll() { queue.sync { orderedEntries.forEach(startLocked) } }
@@ -237,7 +259,8 @@ public final class TunnelSupervisor: @unchecked Sendable {
                     restarts: entry.restarts, retryIn: entry.state == .waiting ? retryIn : nil,
                     log: entry.log, passwordRequestID: entry.passwordRequestID,
                     hostKey: entry.hostKeyRequest,
-                    p2pTransport: entry.config.kind == .p2p && entry.state == .running ? entry.p2pTransport : nil
+                    p2pTransport: entry.config.kind == .p2p && entry.state == .running ? entry.p2pTransport : nil,
+                    p2pPeers: entry.config.kind == .p2p ? entry.p2pPeers : []
                 )
             }
         }

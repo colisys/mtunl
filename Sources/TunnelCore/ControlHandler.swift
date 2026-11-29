@@ -98,7 +98,7 @@ public final class ControlHandler: @unchecked Sendable {
         case "stopAll":
             supervisor.stopAll()
             return ControlResponse(success: true, statuses: supervisor.statuses(), mihomo: mihomo.currentStatus())
-        case "start", "startSession", "trustHostKey", "stop", "restart":
+        case "start", "startSession", "trustHostKey", "stop", "restart", "banP2PPeer":
             return perform(request)
         case "shutdown":
             mihomo.stop()
@@ -145,6 +145,11 @@ public final class ControlHandler: @unchecked Sendable {
             }
         case "start": supervisor.start(match.id)
         case "stop": supervisor.stop(match.id)
+        case "banP2PPeer":
+            guard let ip = request.p2pVirtualIP,
+                  supervisor.banP2PPeer(match.id, virtualIP: ip) else {
+                return ControlResponse(success: false, error: "加入者地址无效或已封禁")
+            }
         default: supervisor.restart(match.id)
         }
         return ControlResponse(success: true, statuses: supervisor.statuses(), mihomo: mihomo.currentStatus())

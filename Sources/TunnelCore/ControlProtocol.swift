@@ -1,8 +1,8 @@
 import Foundation
 
 public enum ControlProtocol {
-    // Replace older daemons that do not forward the IPv6 direct opt-in.
-    public static let version = 15
+    // Replace older daemons that do not forward NAT/IPv4/IPv6 direct transport.
+    public static let version = 17
 }
 
 public enum TunnelState: String, Codable, Sendable {
@@ -29,7 +29,20 @@ public struct HostKeyChallenge: Codable, Equatable, Sendable {
 }
 
 public enum P2PTransport: String, Codable, Sendable {
-    case direct, relay
+    case direct4, direct6, relay
+}
+
+public struct P2PPeerStatus: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { virtualIP }
+    public var virtualIP: String
+    public var transport: P2PTransport?
+    public var connected: Bool
+
+    public init(virtualIP: String, transport: P2PTransport? = nil, connected: Bool = true) {
+        self.virtualIP = virtualIP
+        self.transport = transport
+        self.connected = connected
+    }
 }
 
 public struct TunnelStatus: Codable, Equatable, Identifiable, Sendable {
@@ -46,11 +59,13 @@ public struct TunnelStatus: Codable, Equatable, Identifiable, Sendable {
     /// Non-secret challenge issued only after actual final-target password fallback evidence.
     public var passwordRequestID: UUID?
     public var hostKey: HostKeyChallenge?
+    public var p2pPeers: [P2PPeerStatus]
 
     public init(
         id: UUID, name: String, state: TunnelState, pid: Int32? = nil, message: String? = nil,
         restarts: Int = 0, retryIn: Int? = nil, log: [String] = [], passwordRequestID: UUID? = nil,
-        hostKey: HostKeyChallenge? = nil, p2pTransport: P2PTransport? = nil
+        hostKey: HostKeyChallenge? = nil, p2pTransport: P2PTransport? = nil,
+        p2pPeers: [P2PPeerStatus] = []
     ) {
         self.id = id
         self.name = name
@@ -63,6 +78,7 @@ public struct TunnelStatus: Codable, Equatable, Identifiable, Sendable {
         self.log = log
         self.passwordRequestID = passwordRequestID
         self.hostKey = hostKey
+        self.p2pPeers = p2pPeers
     }
 }
 
@@ -78,16 +94,19 @@ public struct ControlRequest: Codable, Sendable {
     public var hostKeyRequestID: UUID?
     /// P2P pre-shared key. Session-only; never persisted or included in argv/logs.
     public var p2pPreSharedKey: String?
+    public var p2pVirtualIP: String?
 
     public init(command: String, target: String? = nil, oneTimePassword: String? = nil,
                 passwordRequestID: UUID? = nil, hostKeyRequestID: UUID? = nil,
-                p2pPreSharedKey: String? = nil) {
+                p2pPreSharedKey: String? = nil,
+                p2pVirtualIP: String? = nil) {
         self.command = command == "start" && (oneTimePassword != nil || p2pPreSharedKey != nil) ? "startSession" : command
         self.target = target
         self.oneTimePassword = oneTimePassword
         self.passwordRequestID = passwordRequestID
         self.hostKeyRequestID = hostKeyRequestID
         self.p2pPreSharedKey = p2pPreSharedKey
+        self.p2pVirtualIP = p2pVirtualIP
     }
 }
 

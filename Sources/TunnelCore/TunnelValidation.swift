@@ -108,6 +108,9 @@ extension TunnelConfig {
                         throw TunnelValidationError("房主模式的虚拟 IP 和房主 IP 必须一致")
                     }
                 }
+                guard p2pBannedPeers.allSatisfy({ $0 != p2pVirtualIP && Self.isP2PAddress($0) }) else {
+                    throw TunnelValidationError("封禁加入者列表中的地址无效或指向房主自身")
+                }
                 guard let peers = p2pPeerIP,
                       Self.validP2PPeerList(peers),
                       Self.peerListExcludesAddress(peers, address: p2pVirtualIP) else {

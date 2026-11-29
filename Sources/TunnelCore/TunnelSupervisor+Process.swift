@@ -28,6 +28,8 @@ extension TunnelSupervisor {
         // The P2P key remains session-only and is reused across stop/start in this daemon process.
         entry.sshReady = false
         entry.p2pReady = false
+        entry.p2pPeers.removeAll()
+        entry.activeP2PPeer = nil
         entry.passwordRequestID = nil
         entry.sshTarget = nil
         entry.hostKeyRequest = nil
@@ -66,7 +68,7 @@ extension TunnelSupervisor {
         }
     }
 
-    private func terminateP2P(_ entry: Entry) {
+    func terminateP2P(_ entry: Entry) {
         guard let process = entry.p2pProcess else { return }
         entry.p2pGeneration += 1
         process.terminate()
@@ -79,7 +81,7 @@ extension TunnelSupervisor {
         }
     }
 
-    private func launchP2PBridge(_ entry: Entry) {
+    func launchP2PBridge(_ entry: Entry) {
         guard entry.config.kind == .p2p,
               let key = entry.p2pPreSharedKey,
               entry.p2pProcess == nil else { return }
@@ -96,6 +98,9 @@ extension TunnelSupervisor {
         }
         if config.p2pRole == .master, let peerIP = config.p2pPeerIP {
             process.arguments! += ["--peers", peerIP]
+        }
+        if config.p2pRole == .master, !entry.bannedP2PPeers.isEmpty {
+            process.arguments! += ["--banned", entry.bannedP2PPeers.sorted().joined(separator: ",")]
         }
         if config.p2pIPv6Direct { process.arguments! += ["--ipv6-direct"] }
         let keyPipe = Pipe()
@@ -166,6 +171,21 @@ extension TunnelSupervisor {
         while let newline = entry.p2pEventBuffer.firstIndex(of: 10) {
             let event = String(decoding: entry.p2pEventBuffer.prefix(upTo: newline), as: UTF8.self)
             entry.p2pEventBuffer.removeSubrange(...newline)
+            if event.hasPrefix("MTUNL_P2P_PEER_ONLINE ") {
+                let ip = event.dropFirst("MTUNL_P2P_PEER_ONLINE ".count).trimmingCharacters(in: .whitespaces)
+                if !ip.isEmpty {
+                    entry.activeP2PPeer = ip
+                    entry.p2pPeers.removeAll { $0.virtualIP == ip }
+                    entry.p2pPeers.append(P2PPeerStatus(virtualIP: ip, connected: true))
+                }
+                continue
+            }
+            if event.hasPrefix("MTUNL_P2P_PEER_OFFLINE ") {
+                let ip = event.dropFirst("MTUNL_P2P_PEER_OFFLINE ".count).trimmingCharacters(in: .whitespaces)
+                entry.activeP2PPeer = nil
+                entry.p2pPeers.removeAll { $0.virtualIP == ip }
+                continue
+            }
             switch event {
             case "MTUNL_P2P_LISTENING":
                 guard entry.sshReady, !entry.p2pReady else { continue }
@@ -182,8 +202,29 @@ extension TunnelSupervisor {
             case "MTUNL_P2P_CONFIGURING_ROUTE":
                 entry.state = .starting
                 entry.message = "正在配置对端路由，请允许 macOS 管理员授权。"
-            case "MTUNL_P2P_DIRECT": entry.p2pTransport = .direct
-            case "MTUNL_P2P_RELAY": entry.p2pTransport = .relay
+            case "MTUNL_P2P_DIRECT4":
+                entry.p2pTransport = .direct4
+                if let ip = entry.activeP2PPeer,
+                   let index = entry.p2pPeers.firstIndex(where: { $0.virtualIP == ip }) {
+                    entry.p2pPeers[index].transport = .direct4
+                    entry.p2pPeers[index].connected = true
+                }
+            case "MTUNL_P2P_DIRECT6":
+                entry.p2pTransport = .direct6
+                if let ip = entry.activeP2PPeer,
+                   let index = entry.p2pPeers.firstIndex(where: { $0.virtualIP == ip }) {
+                    entry.p2pPeers[index].transport = .direct6
+                    entry.p2pPeers[index].connected = true
+                }
+            case "MTUNL_P2P_DIRECT": entry.p2pTransport = .direct4
+            case "MTUNL_P2P_RELAY":
+                entry.p2pTransport = .relay
+                if let ip = entry.activeP2PPeer,
+                   let index = entry.p2pPeers.firstIndex(where: { $0.virtualIP == ip }) {
+                    entry.p2pPeers[index].transport = .relay
+                    entry.p2pPeers[index].connected = true
+                }
+
             case "MTUNL_P2P_READY":
                 entry.p2pReady = true
                 entry.message = nil
@@ -258,6 +299,8 @@ extension TunnelSupervisor {
         entry.p2pReady = false
 
         entry.p2pEventBuffer.removeAll()
+        entry.p2pPeers.removeAll()
+        entry.activeP2PPeer = nil
         entry.p2pTransport = nil
         entry.p2pFailure = nil
         entry.connectionError = nil

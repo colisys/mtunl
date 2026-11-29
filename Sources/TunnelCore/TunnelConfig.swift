@@ -20,7 +20,7 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
         case id, name, kind, host, user, sshPort, identityFile, jumpHost
         case bindAddress, listenPort, targetHost, targetPort, autoStart
         case sshAuthMethod
-        case p2pRole, p2pVirtualIP, p2pMasterIP, p2pPeerIP, p2pIPv6Direct
+        case p2pRole, p2pVirtualIP, p2pMasterIP, p2pPeerIP, p2pBannedPeers, p2pIPv6Direct
     }
     
     public var id: UUID
@@ -47,6 +47,7 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
     public var p2pVirtualIP: String
     public var p2pMasterIP: String?
     public var p2pPeerIP: String?
+    public var p2pBannedPeers: [String]
     public var p2pIPv6Direct: Bool
 
 
@@ -71,6 +72,7 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
         p2pVirtualIP: String = "10.0.0.2",
         p2pMasterIP: String? = nil,
         p2pPeerIP: String? = nil,
+        p2pBannedPeers: [String] = [],
         p2pIPv6Direct: Bool = false
     ) {
         self.id = id
@@ -91,6 +93,7 @@ public struct TunnelConfig: Identifiable, Equatable, Sendable {
         self.p2pVirtualIP = p2pVirtualIP
         self.p2pMasterIP = p2pMasterIP
         self.p2pPeerIP = p2pPeerIP
+        self.p2pBannedPeers = p2pBannedPeers
         self.p2pIPv6Direct = p2pIPv6Direct
 
     }
@@ -144,6 +147,7 @@ extension TunnelConfig: Codable {
         p2pVirtualIP = try container.decodeIfPresent(String.self, forKey: .p2pVirtualIP) ?? "10.0.0.2"
         p2pMasterIP = try container.decodeIfPresent(String.self, forKey: .p2pMasterIP)
         p2pPeerIP = try container.decodeIfPresent(String.self, forKey: .p2pPeerIP)
+        p2pBannedPeers = try container.decodeIfPresent([String].self, forKey: .p2pBannedPeers) ?? []
 
     }
     
@@ -168,6 +172,7 @@ extension TunnelConfig: Codable {
         try container.encode(p2pVirtualIP, forKey: .p2pVirtualIP)
         try container.encodeIfPresent(p2pMasterIP, forKey: .p2pMasterIP)
         try container.encodeIfPresent(p2pPeerIP, forKey: .p2pPeerIP)
+        try container.encode(p2pBannedPeers, forKey: .p2pBannedPeers)
 
     }
 }

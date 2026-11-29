@@ -129,9 +129,9 @@ private func parseLocal(_ value: String) -> (host: String, port: UInt16)? {
     return (host, port)
 }
 
-private let helloMagic = Data("MTUNLP3\n".utf8)
+private let helloMagic = Data("MTUNLP4\n".utf8)
 private let helloSize = 45 // magic (8), nonce (32), IPv4 (4), flags (1)
-private let offersIPv6Direct = CommandLine.arguments.contains("--ipv6-direct")
+private let offersDirect = CommandLine.arguments.contains("--ipv6-direct") || CommandLine.arguments.contains("--direct")
 
 private struct AuthenticatedPeer {
     let ip: String
@@ -143,7 +143,7 @@ private func authenticate(_ socket: Int32, master: Bool, key: Data, localIP: Str
     var nonce = [UInt8](repeating: 0, count: 32)
     guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return nil }
     let ours = helloMagic + Data(nonce) + Data(localIP.split(separator: ".").compactMap { UInt8($0) })
-            + Data([offersIPv6Direct ? 1 : 0])
+            + Data([offersDirect ? 1 : 0])
     guard ours.count == helloSize else { return nil }
     if master, !sendAll(socket, ours) { return nil }
     guard let theirs = master ? receiveExact(socket, count: helloSize) : initialHello,
@@ -159,7 +159,7 @@ private func authenticate(_ socket: Int32, master: Bool, key: Data, localIP: Str
           HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: Data([master ? 2 : 1]) + transcript,
                                                   using: secret) else { return nil }
     if master, !sendAll(socket, outgoing) { return nil }
-    let directKeys = offersIPv6Direct && flags == 1
+    let directKeys = offersDirect && flags == 1
         ? DirectKeys(secret: secret, transcript: transcript, master: master) : nil
     return AuthenticatedPeer(ip: remoteIP, directKeys: directKeys)
 }
@@ -251,7 +251,7 @@ func isAddressInTen(_ address: String) -> Bool {
     }
 }
 
-private func relay(_ tcp: Int32, _ utun: Int32, direct: IPv6Direct? = nil) {
+private func relay(_ tcp: Int32, _ utun: Int32, direct4: NATDirect? = nil, direct6: IPv6Direct? = nil) {
     let streamWriter = NSLock()
     let cancelled = DispatchSemaphore(value: 0)
 
@@ -269,11 +269,17 @@ private func relay(_ tcp: Int32, _ utun: Int32, direct: IPv6Direct? = nil) {
         if written != framed.count { fail("PACKET_WRITE_FAILED") }
     }
 
-    if let direct {
+    if let direct4 {
         DispatchQueue.global(qos: .utility).async {
-            direct.advertise { sshWrite(Data([0]) + $0) }
+            direct4.advertise { sshWrite(Data([1]) + $0) }
         }
-        DispatchQueue.global(qos: .userInitiated).async { direct.receivePackets(deliver) }
+        DispatchQueue.global(qos: .utility).async { direct4.receivePackets(deliver) }
+    }
+    if let direct6 {
+        DispatchQueue.global(qos: .utility).async {
+            direct6.advertise { sshWrite(Data([0]) + $0) }
+        }
+        DispatchQueue.global(qos: .utility).async { direct6.receivePackets(deliver) }
     }
 
     let tcpClosed = DispatchSemaphore(value: 0)
@@ -295,14 +301,22 @@ private func relay(_ tcp: Int32, _ utun: Int32, direct: IPv6Direct? = nil) {
             guard count >= 24, buffer[0] == 0, buffer[1] == 0, buffer[2] == 0,
                   buffer[3] == UInt8(AF_INET), buffer[4] >> 4 == 4 else { continue }
             let packet = Data(buffer[4..<count])
-            if direct?.sendPacket(packet) != true, !sshWrite(packet) { return }
+            if direct4?.sendPacket(packet) != true,
+               direct6?.sendPacket(packet) != true,
+               !sshWrite(packet) { return }
         }
     }
 
     DispatchQueue(label: "mtunl.p2p.tcp").async {
         while let packet = readFrame(tcp) {
-            if packet.first == 0 { direct?.update(Data(packet.dropFirst())) }
-            else { deliver(packet) }
+            switch packet.first {
+            case 0:
+                if let direct6 { direct6.update(Data(packet.dropFirst())) }
+            case 1:
+                if let direct4 { direct4.update(Data(packet.dropFirst())) }
+            default:
+                deliver(packet)
+            }
         }
         tcpClosed.signal()
     }
@@ -326,6 +340,7 @@ guard let mode = option("--mode"), (mode == "master" || mode == "peer"),
 }
 let expectedMasterIP = option("--master")
 let expectedPeerIP = option("--peers")
+let bannedPeerIP = option("--banned")
 if mode == "peer" {
     guard let expectedMasterIP, isAddressInTen(expectedMasterIP), expectedMasterIP != virtualIP else {
         fail("INVALID_ARGUMENTS")
@@ -355,7 +370,15 @@ private func runSession(_ tcp: Int32, peer: AuthenticatedPeer, prepared: Prepare
     guard setReadTimeout(tcp, seconds: 0) else { return false }
     FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
     FileHandle.standardError.write(Data("MTUNL_P2P_RELAY\n".utf8))
-    relay(tcp, prepared.fd, direct: peer.directKeys.flatMap(IPv6Direct.init(keys:)))
+    if mode == "master" {
+        FileHandle.standardError.write(Data("MTUNL_P2P_PEER_ONLINE \(peer.ip)\n".utf8))
+    }
+    relay(tcp, prepared.fd,
+          direct4: peer.directKeys.flatMap(NATDirect.init(keys:)),
+          direct6: peer.directKeys.flatMap(IPv6Direct.init(keys:)))
+    if mode == "master" {
+        FileHandle.standardError.write(Data("MTUNL_P2P_PEER_OFFLINE \(peer.ip)\n".utf8))
+    }
     close(tcp)
     return true
 }
@@ -378,7 +401,9 @@ if mode == "master" {
         if tcp < 0 { continue }
         if setReadTimeout(tcp, seconds: 5),
            let peer = authenticate(tcp, master: true, key: key, localIP: virtualIP) {
-            guard let whitelist = expectedPeerIP, peerIPAllowed(peer.ip, whitelist: whitelist) else {
+            guard let whitelist = expectedPeerIP,
+                  peerIPAllowed(peer.ip, whitelist: whitelist),
+                  !(bannedPeerIP?.split(separator: ",").map(String.init).contains(peer.ip) ?? false) else {
                 close(tcp)
                 FileHandle.standardError.write(Data("MTUNL_P2P_PEER_IP_MISMATCH\n".utf8))
                 continue

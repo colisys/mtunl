@@ -91,19 +91,34 @@ final class SupervisorTests: XCTestCase {
             found=false
             for arg do if [ "$arg" = --ipv6-direct ]; then found=true; fi; done
             [ "$found" = true ] || exit 1
-            printf 'MTUNL_P2P_DIRECT\\nMTUNL_P2P_READY\\n' >&2
+            printf 'MTUNL_P2P_DIRECT4\\nMTUNL_P2P_READY\\n' >&2
             /bin/sleep 1
             printf 'MTUNL_P2P_RELAY\\n' >&2
             exec /bin/sleep 30
             """, ipv6Direct: true) { sup, config in
             sup.start(config.id, p2pPreSharedKey: "room-secret")
-            XCTAssertTrue(wait { sup.statuses().first?.p2pTransport == .direct })
+            XCTAssertTrue(wait { sup.statuses().first?.p2pTransport == .direct4 })
             XCTAssertTrue(wait { sup.statuses().first?.p2pTransport == .relay })
             XCTAssertEqual(sup.statuses().first?.state, .running)
             sup.stop(config.id)
             XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
             XCTAssertNil(sup.statuses().first?.p2pTransport)
             XCTAssertEqual(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey }, "room-secret")
+        }
+    }
+
+    func testP2PMasterTracksPeerAndBanRemovesIt() throws {
+        try withP2PMaster("""
+            printf 'MTUNL_P2P_LISTENING\nMTUNL_P2P_PEER_ONLINE 10.0.0.3\nMTUNL_P2P_DIRECT4\nMTUNL_P2P_READY\n' >&2
+            exec /bin/sleep 30
+            """) { sup, config in
+            sup.start(config.id, p2pPreSharedKey: "room-secret")
+            XCTAssertTrue(wait { sup.statuses().first?.p2pPeers.first?.virtualIP == "10.0.0.3" })
+            XCTAssertTrue(wait { sup.statuses().first?.p2pPeers.first?.transport == .direct4 })
+            XCTAssertTrue(sup.banP2PPeer(config.id, virtualIP: "10.0.0.3"))
+            XCTAssertTrue(wait { sup.statuses().first?.p2pPeers.isEmpty == true })
+            XCTAssertTrue(sup.queue.sync { sup.entries[config.id]?.bannedP2PPeers.contains("10.0.0.3") == true })
+            sup.stop(config.id)
         }
     }
 

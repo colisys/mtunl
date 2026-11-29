@@ -120,9 +120,9 @@ struct TunnelEditor: View {
                 }
                 .controlSize(.small)
                 .pickerStyle(.segmented)
-                Toggle("尝试 IPv6 直连", isOn: $config.p2pIPv6Direct)
+                Toggle("尝试 IPv4/IPv6 打洞直连", isOn: $config.p2pIPv6Direct)
                     .toggleStyle(.checkbox).controlSize(.small)
-                Text("仅当双方都开启时，才会向对端分享本机公网 IPv6 地址和 UDP 端口。无法直连时使用 SSH 中继。")
+                Text("优先尝试 IPv4 UDP 打洞和 TCP/NAT 直连；不通时尝试 IPv6；都失败才使用 SSH 中继。只有双方都开启时才交换公网地址或端口候选。")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField(hasP2PKey ? "预共享密钥（留空继续使用）" : "预共享密钥（房主和加入者必须相同）", text: $p2pKey)
@@ -142,7 +142,7 @@ struct TunnelEditor: View {
                     }
                 }
                 .controlSize(.small)
-                Text("服务器只作为 SSH 中继，不安装任何 MTunl 服务端软件。房主可填加入者 IP 或 CIDR（逗号分隔），加入者只填房主虚拟 IP。")
+                Text("服务器通常只兜底流量，不安装 MTunl 服务端软件。房主可填加入者 IP 或 CIDR（逗号分隔），加入者只填房主虚拟 IP。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

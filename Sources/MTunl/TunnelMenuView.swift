@@ -81,7 +81,8 @@ struct TunnelMenuView: View {
                                 copy: { model.copyCommand(config) },
                                 openTerminal: { model.openTerminalSession(config) },
                                 openSFTP: { model.openSFTPBrowser(config) },
-                                delete: { model.delete(config) }
+                                delete: { model.delete(config) },
+                                banPeer: { ip in model.banP2PPeer(config, virtualIP: ip) }
                             )
                         }
                     }
@@ -123,6 +124,7 @@ private struct TunnelRow: View {
     let openTerminal: () -> Void
     let openSFTP: () -> Void
     let delete: () -> Void
+    let banPeer: (String) -> Void
 
     private var color: Color {
         switch status?.state {
@@ -141,7 +143,8 @@ private struct TunnelRow: View {
         case .awaitingPeer: return config.p2pRole == .master ? "等待加入者" : "等待房主"
         case .running:
             switch status.p2pTransport {
-            case .direct: return "运行中 · IPv6 直连"
+            case .direct4: return "运行中 · IPv4 直连"
+            case .direct6: return "运行中 · IPv6 直连"
             case .relay: return "运行中 · SSH 中继"
             case nil: return "运行中"
             }
@@ -183,6 +186,26 @@ private struct TunnelRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
+            if config.kind == .p2p, config.p2pRole == .master,
+               let peers = status?.p2pPeers, !peers.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(peers) { peer in
+                        HStack(spacing: 6) {
+                            Circle().fill(peer.connected ? Color.green : Color.secondary)
+                                .frame(width: 6, height: 6)
+                            Text(peer.virtualIP).font(.caption2.monospacedDigit())
+                            Text(peer.transport.map {
+                                switch $0 { case .direct4: return "IPv4直连"; case .direct6: return "IPv6直连"; case .relay: return "SSH中继" }
+                            } ?? "等待模式协商").font(.caption2).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("封禁") { banPeer(peer.virtualIP) }
+                                .controlSize(.mini)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
             if config.exposesToNetwork {
                 Label("监听 \(config.bindAddress)，局域网可访问", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
