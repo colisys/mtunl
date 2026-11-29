@@ -100,33 +100,44 @@ private func parseLocal(_ value: String) -> (host: String, port: UInt16)? {
     return (host, port)
 }
 
-private func psk(_ key: Data) -> SymmetricKey { SymmetricKey(data: key) }
+private let helloMagic = Data("MTUNLP3\n".utf8)
+private let helloSize = 45 // magic (8), nonce (32), IPv4 (4), flags (1)
+private let offersIPv6Direct = CommandLine.arguments.contains("--ipv6-direct")
 
-private func hmacHex(_ key: Data, _ data: Data) -> Data {
-    Data(HMAC<SHA256>.authenticationCode(for: data, using: psk(key)))
+private struct AuthenticatedPeer {
+    let ip: String
+    let directKeys: DirectKeys?
 }
 
-private func authenticate(_ socket: Int32, mode: String, key: Data, initialNonce: Data? = nil) -> Bool {
-    if mode == "master" {
-        var nonce = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return false }
-        let nonceM = Data(nonce)
-        guard sendAll(socket, nonceM),
-              let nonceP = receiveExact(socket, count: 32),
-              let proofP = receiveExact(socket, count: 32) else { return false }
-        guard hmacHex(key, nonceM + nonceP) == proofP else { return false }
-        let proofM = hmacHex(key, nonceP + nonceM)
-        return sendAll(socket, proofM)
-    } else {
-        guard let nonceM = initialNonce else { return false }
-        var nonce = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return false }
-        let nonceP = Data(nonce)
-        let proofP = hmacHex(key, nonceM + nonceP)
-        guard sendAll(socket, nonceP), sendAll(socket, proofP),
-              let proofM = receiveExact(socket, count: 32) else { return false }
-        return hmacHex(key, nonceP + nonceM) == proofM
-    }
+private func authenticate(_ socket: Int32, master: Bool, key: Data, localIP: String,
+                          initialHello: Data? = nil) -> AuthenticatedPeer? {
+    var nonce = [UInt8](repeating: 0, count: 32)
+    guard SecRandomCopyBytes(kSecRandomDefault, nonce.count, &nonce) == errSecSuccess else { return nil }
+    let ours = helloMagic + Data(nonce) + Data(localIP.split(separator: ".").compactMap { UInt8($0) })
+            + Data([offersIPv6Direct ? 1 : 0])
+    guard ours.count == helloSize else { return nil }
+    if master, !sendAll(socket, ours) { return nil }
+    guard let theirs = master ? receiveExact(socket, count: helloSize) : initialHello,
+          theirs.count == helloSize, theirs.starts(with: helloMagic) else { return nil }
+    guard let flags = theirs.last, flags <= 1 else { return nil }
+    let remoteIP = theirs.dropLast().suffix(4).map { String($0) }.joined(separator: ".")
+    guard isAddressInTen(remoteIP), remoteIP != localIP else { return nil }
+    let transcript = master ? ours + theirs : theirs + ours
+    let secret = SymmetricKey(data: key)
+    let outgoing = Data(HMAC<SHA256>.authenticationCode(for: Data([master ? 1 : 2]) + transcript, using: secret))
+    if !master, !sendAll(socket, ours + outgoing) { return nil }
+    guard let proof = receiveExact(socket, count: 32),
+          HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: Data([master ? 2 : 1]) + transcript,
+                                                  using: secret) else { return nil }
+    if master, !sendAll(socket, outgoing) { return nil }
+    let directKeys = offersIPv6Direct && flags == 1
+        ? DirectKeys(secret: secret, transcript: transcript, master: master) : nil
+    return AuthenticatedPeer(ip: remoteIP, directKeys: directKeys)
+}
+
+private func setReadTimeout(_ socket: Int32, seconds: Int) -> Bool {
+    var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+    return setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
 }
 
 private func listenSocket(port: UInt16) -> Int32? {
@@ -211,10 +222,32 @@ func isAddressInTen(_ address: String) -> Bool {
     }
 }
 
-private func relay(_ tcp: Int32, _ utun: Int32) {
+private func relay(_ tcp: Int32, _ utun: Int32, direct: IPv6Direct? = nil) {
     let utunToTCP = DispatchQueue(label: "mtunl.p2p.utun")
     let tcpToUTun = DispatchQueue(label: "mtunl.p2p.tcp")
     let finished = DispatchSemaphore(value: 0)
+    let streamWriter = NSLock()
+
+    @Sendable func sshWrite(_ packet: Data) -> Bool {
+        streamWriter.lock(); defer { streamWriter.unlock() }
+        return sendFrame(tcp, packet)
+    }
+
+    @Sendable func deliver(_ packet: Data) {
+        guard packet.count >= 20, let version = packet.first, version >> 4 == 4 else { return }
+        let framed = Data([0, 0, 0, UInt8(AF_INET)]) + packet
+        let written = framed.withUnsafeBytes { ptr in
+            send(utun, ptr.baseAddress, framed.count, 0)
+        }
+        if written != framed.count { fail("PACKET_WRITE_FAILED") }
+    }
+
+    if let direct {
+        DispatchQueue.global(qos: .utility).async {
+            direct.advertise { sshWrite(Data([0]) + $0) }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { direct.receivePackets(deliver) }
+    }
 
     utunToTCP.async {
         var buffer = [UInt8](repeating: 0, count: 65535)
@@ -224,26 +257,18 @@ private func relay(_ tcp: Int32, _ utun: Int32) {
                 recv(utun, ptr.baseAddress, size, 0)
             }
             if count <= 0 { break }
-            let packet: Data
-            if count >= 8,
-               buffer[0] == 0, buffer[1] == 0, buffer[2] == 0,
-               (buffer[3] == 2 || buffer[3] == 30) {
-                packet = Data(buffer[4..<count])
-            } else {
-                packet = Data(bytes: buffer, count: count)
-            }
-            if !sendFrame(tcp, packet) { break }
+            guard count >= 24, buffer[0] == 0, buffer[1] == 0, buffer[2] == 0,
+                  buffer[3] == UInt8(AF_INET), buffer[4] >> 4 == 4 else { continue }
+            let packet = Data(buffer[4..<count])
+            if direct?.sendPacket(packet) != true, !sshWrite(packet) { break }
         }
         finished.signal()
     }
 
     tcpToUTun.async {
         while let packet = readFrame(tcp) {
-            var framed = Data([0, 0, 0, 2])
-            framed.append(packet)
-            framed.withUnsafeBytes { ptr in
-                _ = send(utun, ptr.baseAddress, framed.count, 0)
-            }
+            if packet.first == 0 { direct?.update(Data(packet.dropFirst())) }
+            else { deliver(packet) }
         }
         finished.signal()
     }
@@ -264,6 +289,12 @@ guard let mode = option("--mode"), (mode == "master" || mode == "peer"),
       let virtualIP = option("--ip"), isAddressInTen(virtualIP) else {
     fail("INVALID_ARGUMENTS")
 }
+let expectedMasterIP = option("--master")
+if mode == "peer" {
+    guard let expectedMasterIP, isAddressInTen(expectedMasterIP), expectedMasterIP != virtualIP else {
+        fail("INVALID_ARGUMENTS")
+    }
+}
 let keyFrame = readExact(.standardInput, count: 4)
 guard let keyFrame,
       keyFrame.count == 4 else { fail("INVALID_PSK_FRAME") }
@@ -271,11 +302,21 @@ let keyLength = keyFrame.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).big
 guard keyLength > 0, keyLength <= 1023,
       let key = readExact(.standardInput, count: Int(keyLength)) else { fail("INVALID_PSK") }
 
-guard let utun = authorizedUTun(ip: virtualIP) else { fail("UTUN_PERMISSION_DENIED") }
+private func runSession(_ tcp: Int32, peer: AuthenticatedPeer) -> Never {
+    FileHandle.standardError.write(Data("MTUNL_P2P_CONFIGURING_ROUTE\n".utf8))
+    guard let utun = authorizedUTun(ip: virtualIP, remoteIP: peer.ip) else { fail("UTUN_PERMISSION_DENIED") }
+    // Do not report running until both sides have set up the route (including any admin prompts).
+    guard setReadTimeout(tcp, seconds: 85), sendAll(tcp, Data([1])),
+          receiveExact(tcp, count: 1) == Data([1]) else { fail("REMOTE_ROUTE_NOT_READY") }
+    guard setReadTimeout(tcp, seconds: 0) else { fail("SOCKET_FAILED") }
+    FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
+    FileHandle.standardError.write(Data("MTUNL_P2P_RELAY\n".utf8))
+    relay(tcp, utun, direct: peer.directKeys.flatMap(IPv6Direct.init(keys:)))
+    fail("DISCONNECTED")
+}
 
 if mode == "master" {
     guard let listener = listenSocket(port: localAddress.port) else {
-        close(utun)
         fail("LISTEN_FAILED")
     }
     FileHandle.standardError.write(Data("MTUNL_P2P_LISTENING\n".utf8))
@@ -288,14 +329,12 @@ if mode == "master" {
             }
         }
         if tcp < 0 { continue }
-        if authenticate(tcp, mode: mode, key: key) {
-            FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
-            relay(tcp, utun)
-        } else {
-            FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
-            close(tcp)
-            continue
+        if setReadTimeout(tcp, seconds: 5),
+           let peer = authenticate(tcp, master: true, key: key, localIP: virtualIP) {
+            close(listener)
+            runSession(tcp, peer: peer)
         }
+        FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
         close(tcp)
     }
 } else {
@@ -303,27 +342,18 @@ if mode == "master" {
     while true {
         if let tcp = connectSocket(port: localAddress.port) {
             // A local SSH forward can accept before its remote target exists.
-            var timeout = timeval(tv_sec: 5, tv_usec: 0)
-            let timeSize = socklen_t(MemoryLayout<timeval>.size)
-            guard setsockopt(tcp, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeSize) == 0,
-                  let nonce = receiveExact(tcp, count: 32) else {
+            guard setReadTimeout(tcp, seconds: 5),
+                  let magic = receiveExact(tcp, count: helloMagic.count) else {
                 close(tcp)
                 Thread.sleep(forTimeInterval: 1)
                 continue
             }
-            if authenticate(tcp, mode: mode, key: key, initialNonce: nonce) {
-                timeout.tv_sec = 0
-                guard setsockopt(tcp, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeSize) == 0 else {
-                    close(tcp); fail("SOCKET_FAILED")
-                }
-                FileHandle.standardError.write(Data("MTUNL_P2P_READY\n".utf8))
-                relay(tcp, utun)
-            } else {
-                FileHandle.standardError.write(Data("MTUNL_P2P_AUTH_FAILED\n".utf8))
-                close(tcp)
-                exit(1)
-            }
-            close(tcp)
+            guard magic == helloMagic else { fail("INCOMPATIBLE_PEER") }
+            guard let rest = receiveExact(tcp, count: helloSize - magic.count),
+                  let peer = authenticate(tcp, master: false, key: key, localIP: virtualIP,
+                                              initialHello: magic + rest) else { fail("AUTH_FAILED") }
+            guard peer.ip == expectedMasterIP else { fail("MASTER_IP_MISMATCH") }
+            runSession(tcp, peer: peer)
         }
         Thread.sleep(forTimeInterval: 1)
     }

@@ -72,6 +72,7 @@ public final class TunnelSupervisor: @unchecked Sendable {
         var p2pGeneration = 0
         var sshReady = false
         var p2pReady = false
+        var p2pTransport: P2PTransport?
         var p2pEventBuffer = Data()
         var p2pFailure: String?
         var sshTarget: SSHTarget? // identity the bridge last saw; binds any password to that target
@@ -235,7 +236,8 @@ public final class TunnelSupervisor: @unchecked Sendable {
                     pid: entry.process.map { $0.processIdentifier }, message: entry.message,
                     restarts: entry.restarts, retryIn: entry.state == .waiting ? retryIn : nil,
                     log: entry.log, passwordRequestID: entry.passwordRequestID,
-                    hostKey: entry.hostKeyRequest
+                    hostKey: entry.hostKeyRequest,
+                    p2pTransport: entry.config.kind == .p2p && entry.state == .running ? entry.p2pTransport : nil
                 )
             }
         }

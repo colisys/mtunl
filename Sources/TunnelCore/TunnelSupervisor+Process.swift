@@ -91,6 +91,10 @@ extension TunnelSupervisor {
             "--local", "127.0.0.1:\(config.listenPort)",
             "--ip", config.p2pVirtualIP,
         ]
+        if config.p2pRole == .peer, let masterIP = config.p2pMasterIP {
+            process.arguments! += ["--master", masterIP]
+        }
+        if config.p2pIPv6Direct { process.arguments! += ["--ipv6-direct"] }
         let keyPipe = Pipe()
         process.standardInput = keyPipe
         var frame = Data()
@@ -168,6 +172,11 @@ extension TunnelSupervisor {
                 guard entry.sshReady, !entry.p2pReady else { continue }
                 entry.state = .awaitingPeer
                 entry.message = "尚未收到房主响应，请确认房间已启动，且 SSH 服务器与中继端口一致。"
+            case "MTUNL_P2P_CONFIGURING_ROUTE":
+                entry.state = .starting
+                entry.message = "正在配置对端路由，请允许 macOS 管理员授权。"
+            case "MTUNL_P2P_DIRECT": entry.p2pTransport = .direct
+            case "MTUNL_P2P_RELAY": entry.p2pTransport = .relay
             case "MTUNL_P2P_READY":
                 entry.p2pReady = true
                 entry.message = nil
@@ -180,6 +189,16 @@ extension TunnelSupervisor {
                 }
             case "MTUNL_P2P_UTUN_PERMISSION_DENIED":
                 entry.p2pFailure = "无法创建或配置虚拟网卡，请确认已允许 macOS 管理员授权"
+            case "MTUNL_P2P_MASTER_IP_MISMATCH":
+                entry.p2pFailure = "房主实际虚拟 IP 与配置不一致，请核对「房主 IP」。"
+            case "MTUNL_P2P_INCOMPATIBLE_PEER":
+                entry.p2pFailure = "P2P 协议不兼容，请将两台 Mac 都更新到同一版本。"
+            case "MTUNL_P2P_REMOTE_ROUTE_NOT_READY":
+                entry.p2pFailure = "对端未完成路由配置，请检查对端的管理员授权及错误提示。"
+            case "MTUNL_P2P_PACKET_WRITE_FAILED":
+                entry.p2pFailure = "无法将数据写入 P2P 虚拟网卡。"
+            case "MTUNL_P2P_DISCONNECTED":
+                entry.p2pFailure = "对端已断开，请重新启动房间和加入者隧道。"
             case "MTUNL_P2P_UTUN_UNAVAILABLE": entry.p2pFailure = "无法创建 macOS 虚拟网卡"
             case "MTUNL_P2P_LISTEN_FAILED": entry.p2pFailure = "无法监听 P2P 本地桥接端口，请检查端口占用"
             case "MTUNL_P2P_INVALID_ARGUMENTS": entry.p2pFailure = "P2P 网桥配置无效，请检查虚拟 IP 和端口"
@@ -230,6 +249,7 @@ extension TunnelSupervisor {
         entry.p2pReady = false
 
         entry.p2pEventBuffer.removeAll()
+        entry.p2pTransport = nil
         entry.p2pFailure = nil
         entry.connectionError = nil
         entry.hostKeyEvent = nil

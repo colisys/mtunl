@@ -52,18 +52,18 @@ private func transfer(_ socket: Int32, sending: Int32? = nil) -> Int32? {
 }
 
 func runUTunWorker(_ args: [String]) -> Bool {
-    guard geteuid() == 0, args.count == 5, let uuid = UUID(uuidString: args[2]), uuid.uuidString == args[2],
-          let uid = uid_t(args[3]), uid != 0, uid != uid_t.max, String(uid) == args[3], isAddressInTen(args[4]) else { return false }
+    guard geteuid() == 0, args.count == 6, let uuid = UUID(uuidString: args[2]), uuid.uuidString == args[2],
+          let uid = uid_t(args[3]), uid != 0, uid != uid_t.max, String(uid) == args[3],
+          isAddressInTen(args[4]), isAddressInTen(args[5]), args[4] != args[5] else { return false }
     alarm(10) // Includes connect and handoff even if the requester disappears.
     let sock = socket(AF_UNIX, SOCK_STREAM, 0)
     guard sock >= 0 else { return false }; defer { close(sock) }
     guard unixAddress(endpoint(args[2]), { Darwin.connect(sock, $0, $1) }) == 0, peerIs(sock, uid),
           let (fd, name) = openUTun() else { return false }; defer { close(fd) }
-    // No remote address is supplied to the bridge on master. Use the local
-    // address as the point-to-point destination; preserve the existing /8.
+    // macOS installs a host route to the point-to-point destination, not to our own IP.
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/sbin/ifconfig")
-    p.arguments = [name, "inet", args[4], args[4], "netmask", "255.0.0.0", "up"]
+    p.arguments = [name, "inet", args[4], args[5], "netmask", "0xffffffff", "up"]
     p.environment = [:]
     do { try p.run() } catch { return false }
     let limit = ProcessInfo.processInfo.systemUptime + 4
@@ -76,7 +76,7 @@ private func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of
 
 private var interrupted: sig_atomic_t = 0
 
-func authorizedUTun(ip: String) -> Int32? {
+func authorizedUTun(ip: String, remoteIP: String) -> Int32? {
     // Let shutdown unwind the prompt and remove the rendezvous directory.
     let oldTerm = signal(SIGTERM) { _ in interrupted = 1 }
     let oldInt = signal(SIGINT) { _ in interrupted = 1 }
@@ -94,7 +94,7 @@ func authorizedUTun(ip: String) -> Int32? {
     guard unixAddress(path, { Darwin.bind(listener, $0, $1) }) == 0 else { return nil }; defer { unlink(path) }
     guard listen(listener, 1) == 0, fcntl(listener, F_SETFL, O_NONBLOCK) == 0 else { return nil }
 
-    let command = "exec /usr/bin/env -i " + [binary, "--utun-worker", token, String(getuid()), ip].map(shellQuote).joined(separator: " ") + " </dev/null >/dev/null 2>&1"
+    let command = "exec /usr/bin/env -i " + [binary, "--utun-worker", token, String(getuid()), ip, remoteIP].map(shellQuote).joined(separator: " ") + " </dev/null >/dev/null 2>&1"
     let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")

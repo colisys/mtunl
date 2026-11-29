@@ -7,6 +7,19 @@ final class ValidationTests: XCTestCase {
                      targetHost: "localhost", targetPort: 5432)
     }
 
+    func testP2PIPv6DirectConfigRoundTripAndLegacyDefault() throws {
+        var config = TunnelConfig(kind: .p2p)
+        XCTAssertFalse(config.p2pIPv6Direct)
+        config.p2pIPv6Direct = true
+        let data = try JSONEncoder().encode(config)
+        XCTAssertEqual(try JSONDecoder().decode(TunnelConfig.self, from: data), config)
+
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "p2pIPv6Direct")
+        let oldData = try JSONSerialization.data(withJSONObject: legacy)
+        XCTAssertFalse(try JSONDecoder().decode(TunnelConfig.self, from: oldData).p2pIPv6Direct)
+    }
+
     func testValidConfigPasses() throws {
         try valid().validate()
     }

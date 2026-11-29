@@ -1,8 +1,8 @@
 import Foundation
 
 public enum ControlProtocol {
-    // Replace older daemons that can prompt for Keychain access at startup.
-    public static let version = 8
+    // Replace older daemons that do not forward the IPv6 direct opt-in.
+    public static let version = 10
 }
 
 public enum TunnelState: String, Codable, Sendable {
@@ -28,10 +28,15 @@ public struct HostKeyChallenge: Codable, Equatable, Sendable {
     }
 }
 
+public enum P2PTransport: String, Codable, Sendable {
+    case direct, relay
+}
+
 public struct TunnelStatus: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var name: String
     public var state: TunnelState
+    public var p2pTransport: P2PTransport?
     public var pid: Int32?
     public var message: String?
     public var restarts: Int
@@ -45,11 +50,12 @@ public struct TunnelStatus: Codable, Equatable, Identifiable, Sendable {
     public init(
         id: UUID, name: String, state: TunnelState, pid: Int32? = nil, message: String? = nil,
         restarts: Int = 0, retryIn: Int? = nil, log: [String] = [], passwordRequestID: UUID? = nil,
-        hostKey: HostKeyChallenge? = nil
+        hostKey: HostKeyChallenge? = nil, p2pTransport: P2PTransport? = nil
     ) {
         self.id = id
         self.name = name
         self.state = state
+        self.p2pTransport = p2pTransport
         self.pid = pid
         self.message = message
         self.restarts = restarts

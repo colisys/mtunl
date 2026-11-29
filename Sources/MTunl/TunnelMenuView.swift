@@ -138,7 +138,12 @@ private struct TunnelRow: View {
         case .stopped: return "已停止"
         case .starting: return "连接中…"
         case .awaitingPeer: return config.p2pRole == .master ? "等待加入者" : "等待房主"
-        case .running: return "运行中"
+        case .running:
+            switch status.p2pTransport {
+            case .direct: return "运行中 · IPv6 直连"
+            case .relay: return "运行中 · SSH 中继"
+            case nil: return "运行中"
+            }
         case .waiting: return "重试中" + (status.retryIn.map { "（\($0) 秒）" } ?? "")
         case .failed: return "失败"
         }

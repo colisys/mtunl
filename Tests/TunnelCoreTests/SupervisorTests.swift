@@ -37,7 +37,7 @@ final class SupervisorTests: XCTestCase {
         XCTAssertNil(sup.statuses().first?.pid)
     }
 
-    private func withP2PMaster(_ script: String, test: (TunnelSupervisor, TunnelConfig) throws -> Void) throws {
+    private func withP2PMaster(_ script: String, ipv6Direct: Bool = false, test: (TunnelSupervisor, TunnelConfig) throws -> Void) throws {
         let sshBridge = FileManager.default.temporaryDirectory.appendingPathComponent("mtunl-p2p-ssh-\(UUID().uuidString)")
         let p2pBridge = FileManager.default.temporaryDirectory.appendingPathComponent("mtunl-p2p-native-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: sshBridge); try? FileManager.default.removeItem(at: p2pBridge) }
@@ -51,6 +51,7 @@ final class SupervisorTests: XCTestCase {
                                   targetHost: "127.0.0.1", targetPort: 36272,
                                   p2pRole: .master, p2pVirtualIP: "10.0.0.2",
                                   p2pMasterIP: "10.0.0.2")
+        config.p2pIPv6Direct = ipv6Direct
         config.autoStart = true // Previously saved P2P configurations could carry this flag.
         let sup = TunnelSupervisor(backoff: Backoff(base: 0.02, cap: 0.02), stableAfter: 0.02,
                                    portInUse: { _, _ in false }, bridgePath: sshBridge.path,
@@ -62,6 +63,7 @@ final class SupervisorTests: XCTestCase {
 
     func testP2PStartUsesSessionKeyAndReachesRunning() throws {
         try withP2PMaster("""
+            for arg do [ "$arg" != --ipv6-direct ] || exit 1; done
             printf 'MTUNL_P2P_LISTENING\\n' >&2
             /bin/sleep 1
             printf 'MTUNL_P2P_READY\\n' >&2
@@ -80,6 +82,26 @@ final class SupervisorTests: XCTestCase {
             sup.stop(config.id)
             XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
             XCTAssertNil(sup.queue.sync { sup.entries[config.id]?.p2pPreSharedKey })
+        }
+    }
+
+    func testP2PIPv6DirectFlagAndTransportEvents() throws {
+        try withP2PMaster("""
+            found=false
+            for arg do if [ "$arg" = --ipv6-direct ]; then found=true; fi; done
+            [ "$found" = true ] || exit 1
+            printf 'MTUNL_P2P_DIRECT\\nMTUNL_P2P_READY\\n' >&2
+            /bin/sleep 1
+            printf 'MTUNL_P2P_RELAY\\n' >&2
+            exec /bin/sleep 30
+            """, ipv6Direct: true) { sup, config in
+            sup.start(config.id, p2pPreSharedKey: "room-secret")
+            XCTAssertTrue(wait { sup.statuses().first?.p2pTransport == .direct })
+            XCTAssertTrue(wait { sup.statuses().first?.p2pTransport == .relay })
+            XCTAssertEqual(sup.statuses().first?.state, .running)
+            sup.stop(config.id)
+            XCTAssertTrue(wait { sup.statuses().first?.state == .stopped })
+            XCTAssertNil(sup.statuses().first?.p2pTransport)
         }
     }
 

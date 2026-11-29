@@ -116,6 +116,11 @@ struct TunnelEditor: View {
                 }
                 .controlSize(.small)
                 .pickerStyle(.segmented)
+                Toggle("尝试 IPv6 直连", isOn: $config.p2pIPv6Direct)
+                    .toggleStyle(.checkbox).controlSize(.small)
+                Text("仅当双方都开启时，才会向对端分享本机公网 IPv6 地址和 UDP 端口。无法直连时使用 SSH 中继。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 SecureField("预共享密钥（房主和加入者必须相同）", text: $p2pKey)
                     .textFieldStyle(.roundedBorder).controlSize(.small)
                 Text("密钥仅保存在本次应用进程内存，不写入配置文件或命令行；关闭应用后需要重新输入。")
