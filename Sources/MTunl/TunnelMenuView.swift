@@ -26,7 +26,7 @@ struct TunnelMenuView: View {
                 list
             }
 
-            if let message = model.errorMessage {
+            if let message = model.menuErrorMessage {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -58,8 +58,15 @@ struct TunnelMenuView: View {
                 .help("新建隧道")
                 .accessibilityLabel("新建隧道")
             }
-            Button("通知设置…") { showingNotifications = true }
-                .controlSize(.small).font(.caption)
+            HStack {
+                Button("通知设置…") { showingNotifications = true }
+                Button("打开日志目录") {
+                    let directory = FileManager.default.homeDirectoryForCurrentUser
+                        .appendingPathComponent("Library/Logs", isDirectory: true)
+                    NSWorkspace.shared.open(directory)
+                }
+            }
+            .controlSize(.small).font(.caption)
             MihomoPanel(model: model)
 
             if model.configs.isEmpty {

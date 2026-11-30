@@ -202,6 +202,29 @@ final class PasswordSessionTests: XCTestCase {
         XCTAssertTrue(sup.statuses().first?.message?.contains("指纹已变化") == true)
     }
 
+    func testTokenlessPasswordCannotConsumeObservedTargetChallenge() throws {
+        let bridge = try fixture("printf 'MTUNL_TARGET root alias 22\\n' >&2\nexit 79")
+        defer { try? FileManager.default.removeItem(at: bridge) }
+        let sup = TunnelSupervisor(portInUse: { _, _ in false }, bridgePath: bridge.path)
+        defer { sup.shutdown() }
+        let directory = bridge.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        let handler = ControlHandler(supervisor: sup, store: ConfigStore(url: directory.appendingPathComponent("config")),
+                                     mihomoStore: MihomoConfigStore(url: directory.appendingPathComponent("mihomo")), onShutdown: {})
+        let config = passwordConfig()
+        sup.apply([config])
+        let target = config.id.uuidString
+        let unsolicited = ControlRequest(command: "start", target: target, oneTimePassword: "fixture")
+        XCTAssertFalse(handler.handle(unsolicited).success)
+        XCTAssertEqual(sup.statuses().first?.state, .stopped)
+        XCTAssertTrue(handler.handle(ControlRequest(command: "start", target: target)).success)
+        XCTAssertTrue(wait { sup.statuses().first?.passwordRequestID != nil })
+        let token = try XCTUnwrap(sup.statuses().first?.passwordRequestID)
+        XCTAssertFalse(handler.handle(unsolicited).success)
+        XCTAssertEqual(sup.statuses().first?.passwordRequestID, token)
+        XCTAssertTrue(handler.handle(ControlRequest(command: "startSession", target: target, oneTimePassword: "fixture",
+                                                    passwordRequestID: token)).success)
+    }
+
     func testPasswordRequestWithoutObservedTargetIsRefused() throws {
         let bridge = try fixture("exit 79")
         defer { try? FileManager.default.removeItem(at: bridge) }

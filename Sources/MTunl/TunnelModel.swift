@@ -8,12 +8,26 @@ import TunnelCore
 @MainActor
 final class TunnelModel: ObservableObject {
     @Published private(set) var configs: [TunnelConfig] = []
-    @Published private(set) var statuses: [UUID: TunnelStatus] = [:]
+    @Published private(set) var statuses: [UUID: TunnelStatus] = [:] {
+        didSet {
+            for id in passwordErrors.keys.filter({ statuses[$0]?.state == .running }) {
+                passwordErrors.removeValue(forKey: id)
+            }
+        }
+    }
     @Published private(set) var daemonRunning = false
     @Published private(set) var agentInstalled = LaunchAgent.isInstalled
     @Published private(set) var mihomoSettings = (try? MihomoConfigStore().load()) ?? MihomoSettings()
     @Published private(set) var mihomoStatus = MihomoStatus()
     @Published var errorMessage: String?
+    @Published private var passwordErrors: [UUID: String] = [:]
+
+    var menuErrorMessage: String? {
+        errorMessage ?? configs.lazy.compactMap { config in
+            guard self.statuses[config.id]?.state != .running else { return nil as String? }
+            return self.passwordErrors[config.id]
+        }.first
+    }
 
     private var store = ConfigStore()
     private let client = ControlClient()
@@ -217,7 +231,7 @@ final class TunnelModel: ObservableObject {
         return state != .stopped && state != .failed
     }
 
-    func toggle(_ config: TunnelConfig, oneTimePassword: String? = nil) {
+    func toggle(_ config: TunnelConfig) {
         if config.kind == .p2p, !isActive(config) {
             guard daemonRunning else {
                 errorMessage = "守护进程正在启动或升级，请稍后再试。"
@@ -231,22 +245,11 @@ final class TunnelModel: ObservableObject {
                 p2pKeys[config.id] = key
                 send("start", target: config.id.uuidString, p2pPreSharedKey: key)
             }
+        } else if isActive(config) {
+            send("stop", target: config.id.uuidString)
         } else {
-            // Stop/reconnect within the app preserves session-only credentials.
-            if isActive(config) {
-                send("stop", target: config.id.uuidString, oneTimePassword: oneTimePassword)
-            } else if let password = oneTimePassword {
-                send("start", target: config.id.uuidString, oneTimePassword: password)
-            } else if let password = sshPasswords[config.id] {
-                sshKeychainAttempted.insert(config.id)
-                send("start", target: config.id.uuidString, oneTimePassword: password)
-            } else if let password = MTunlKeychain.loadPassword(for: config) {
-                sshPasswords[config.id] = password
-                sshKeychainAttempted.insert(config.id)
-                send("start", target: config.id.uuidString, oneTimePassword: password)
-            } else {
-                send("start", target: config.id.uuidString, oneTimePassword: oneTimePassword)
-            }
+            sshKeychainAttempted.remove(config.id)
+            send("start", target: config.id.uuidString)
         }
     }
 
@@ -294,17 +297,26 @@ final class TunnelModel: ObservableObject {
                                                         p2pPreSharedKey: p2pPreSharedKey,
                                                         p2pVirtualIP: p2pVirtualIP)) }
             }.value
+            let passwordTunnel = passwordRequestID == nil ? nil : target.flatMap(UUID.init(uuidString:))
+            @MainActor func reportFailure(_ message: String?) {
+                if let id = passwordTunnel {
+                    if statuses[id]?.state != .running { passwordErrors[id] = message }
+                } else {
+                    errorMessage = message
+                }
+            }
             switch result {
             case .success(let response):
-                if !response.success { errorMessage = response.error }
+                if !response.success { reportFailure(response.error) }
                 else {
+                    if let id = passwordTunnel { passwordErrors.removeValue(forKey: id) }
                     if let mihomo = response.mihomo { mihomoStatus = mihomo }
                     if let list = response.statuses {
                         statuses = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
                     }
                 }
             case .failure(let error):
-                errorMessage = error.localizedDescription
+                reportFailure(error.localizedDescription)
             }
         }
     }
