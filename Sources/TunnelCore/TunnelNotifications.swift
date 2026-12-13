@@ -5,6 +5,46 @@ import CryptoKit
 
 public enum TunnelEvent: String {
     case disconnected, recovered
+
+    public var title: String {
+        switch self {
+        case .disconnected: return "隧道已断开"
+        case .recovered: return "隧道已恢复"
+        }
+    }
+}
+
+/// Notification copy for one tunnel event. Only the tunnel's own display
+/// fields are used; credentials never reach this type.
+public struct TunnelNotificationMessage: Equatable, Sendable {
+    public let title: String
+    public let body: String
+
+    public init(title: String, body: String) {
+        self.title = title
+        self.body = body
+    }
+
+    public init(_ config: TunnelConfig, _ event: TunnelEvent) {
+        let name = config.name.isEmpty ? "未命名隧道" : config.name
+        title = "\(event.title)：\(name)"
+        body = config.notificationFields
+            .map { "\($0.0)：\($0.1)" }
+            .joined(separator: "\n")
+    }
+}
+
+extension TunnelConfig {
+    /// Labeled address/user/port lines shown in push notifications.
+    var notificationFields: [(String, String)] {
+        guard !host.isEmpty else {
+            return [("地址", bindAddress), ("端口", String(listenPort))]
+        }
+        var fields = [("地址", host)]
+        if let user, !user.isEmpty { fields.append(("用户", user)) }
+        fields.append(("端口", String(sshPort ?? 22)))
+        return fields
+    }
 }
 
 private final class RejectRedirect: NSObject, URLSessionTaskDelegate {
@@ -156,19 +196,28 @@ public struct TunnelNotifications {
         return url
     }
 
-    private func ntfyRequest(_ message: String) throws -> URLRequest? {
+    /// ntfy accepts UTF-8 headers, but CFNetwork drops non-ASCII header values,
+    /// so the title goes out as an RFC 2047 base64 encoded word.
+    static func ntfyTitleHeader(_ title: String) -> String {
+        guard !title.unicodeScalars.allSatisfy({ $0.isASCII }) else { return title }
+        return "=?UTF-8?B?\(Data(title.utf8).base64EncodedString())?="
+    }
+
+    private func ntfyRequest(_ message: TunnelNotificationMessage) throws -> URLRequest? {
         guard let url = try Self.ntfyEndpoint(settings) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = "POST"
+        request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.ntfyTitleHeader(message.title), forHTTPHeaderField: "Title")
         if let token = settings.ntfyToken {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
-        request.httpBody = Data(message.utf8)
+        request.httpBody = Data(message.body.utf8)
         return request
     }
 
-    func requests(_ id: UUID, _ event: TunnelEvent) -> [URLRequest] {
-        let message = "Tunnel \(id.uuidString) \(event.rawValue)"
+    func requests(_ config: TunnelConfig, _ event: TunnelEvent) -> [URLRequest] {
+        let message = TunnelNotificationMessage(config, event)
         return [try? barkRequest(message), try? ntfyRequest(message)].compactMap { $0 }
     }
 
@@ -190,7 +239,7 @@ public struct TunnelNotifications {
     static func testAndSave(_ settings: Settings, beside config: URL,
                             transport: (URLRequest) async throws -> (Data, URLResponse)) async throws {
         let notifications = Self(settings: settings)
-        let message = "MTunl 测试通知"
+        let message = TunnelNotificationMessage(title: "MTunl 测试通知", body: "这是一条来自 MTunl 的测试通知。")
         var failures: [String] = []
         for (provider, build) in [("Bark", notifications.barkRequest), ("ntfy", notifications.ntfyRequest)] {
             let request: URLRequest
@@ -250,9 +299,9 @@ public struct TunnelNotifications {
         }
     }
 
-    private func barkRequest(_ message: String) throws -> URLRequest? {
+    private func barkRequest(_ message: TunnelNotificationMessage) throws -> URLRequest? {
         guard let url = try Self.barkEndpoint(settings) else { return nil }
-        var payload = ["title": "MTunl", "body": message]
+        var payload = ["title": message.title, "body": message.body]
         payload["sound"] = settings.sound
         payload["level"] = settings.level
         payload["group"] = settings.group
@@ -278,8 +327,8 @@ public struct TunnelNotifications {
         return request
     }
 
-    public func send(_ id: UUID, _ event: TunnelEvent) {
-        for request in requests(id, event) {
+    public func send(_ config: TunnelConfig, _ event: TunnelEvent) {
+        for request in requests(config, event) {
             Self.session.dataTask(with: request) { _, _, _ in }.resume()
         }
     }

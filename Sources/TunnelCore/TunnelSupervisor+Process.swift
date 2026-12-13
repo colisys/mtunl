@@ -487,7 +487,7 @@ extension TunnelSupervisor {
         Self.finishStderr(entry)
         if entry.desired, !entry.stopping, entry.state == .running, !entry.outage {
             entry.outage = true
-            entry.notify(entry.config.id, .disconnected)
+            entry.notify(entry.config, .disconnected)
         }
         entry.errorPipe = nil
         entry.process = nil

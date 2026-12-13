@@ -2,6 +2,11 @@ import XCTest
 @testable import TunnelCore
 
 final class TunnelNotificationTests: XCTestCase {
+    private func tunnel(id: UUID = UUID()) -> TunnelConfig {
+        TunnelConfig(id: id, name: "报告生成服务器", kind: .dynamic, host: "113.45.133.115",
+                     user: "root", sshPort: 2222, listenPort: 2323)
+    }
+
     func testPrivateRoundTripAndDisable() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -15,21 +20,43 @@ final class TunnelNotificationTests: XCTestCase {
         XCTAssertThrowsError(try TunnelNotifications.save(.init(barkURL: "http://example.invalid/key"), beside: config))
         XCTAssertEqual(try TunnelNotifications.read(beside: config)?.barkURL, endpoint)
         try TunnelNotifications.save(.init(), beside: config)
-        XCTAssertEqual(TunnelNotifications.load(beside: config)?.requests(UUID(), .recovered).count, 0)
+        XCTAssertEqual(TunnelNotifications.load(beside: config)?.requests(tunnel(), .recovered).count, 0)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         XCTAssertThrowsError(try TunnelNotifications.read(beside: config))
     }
 
     func testRequestsWithoutDelivery() throws {
-        let id = UUID()
         let settings = TunnelNotifications.Settings(barkURL: "https://example.invalid/key", ntfyURL: "https://example.invalid/topic", ntfyToken: "test")
-        let requests = TunnelNotifications(settings: settings).requests(id, .disconnected)
+        let requests = TunnelNotifications(settings: settings).requests(tunnel(), .disconnected)
         XCTAssertEqual(requests.count, 2)
         guard requests.count == 2 else { return }
         let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(requests[0].httpBody))
-        XCTAssertEqual(body["body"], "Tunnel \(id) disconnected")
+        XCTAssertEqual(body["title"], "隧道已断开：报告生成服务器")
+        XCTAssertEqual(body["body"], "地址：113.45.133.115\n用户：root\n端口：2222")
         XCTAssertNil(requests[0].value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Title"),
+                       "=?UTF-8?B?\(Data("隧道已断开：报告生成服务器".utf8).base64EncodedString())?=")
+        XCTAssertEqual(requests[1].httpBody, Data("地址：113.45.133.115\n用户：root\n端口：2222".utf8))
         XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Authorization"), "Bearer test")
+    }
+
+    func testRecoveredCopyAndFieldsWithoutSSHHost() {
+        let remote = TunnelConfig(name: "", kind: .relay, host: "", user: "ignored",
+                                  listenPort: 8080, targetHost: "example.invalid", targetPort: 80)
+        let message = TunnelNotificationMessage(remote, .recovered)
+        XCTAssertEqual(message.title, "隧道已恢复：未命名隧道")
+        XCTAssertEqual(message.body, "地址：\(TunnelConfig.loopback)\n端口：8080")
+        let ssh = TunnelNotificationMessage(tunnel(), .recovered)
+        XCTAssertEqual(ssh.title, "隧道已恢复：报告生成服务器")
+        XCTAssertEqual(ssh.body, "地址：113.45.133.115\n用户：root\n端口：2222")
+    }
+
+    func testNtfyTitleHeaderStaysASCII() {
+        XCTAssertEqual(TunnelNotifications.ntfyTitleHeader("Tunnel down"), "Tunnel down")
+        XCTAssertEqual(TunnelNotifications.ntfyTitleHeader("隧道已断开"),
+                       "=?UTF-8?B?\(Data("隧道已断开".utf8).base64EncodedString())?=")
+        XCTAssertEqual(Data(base64Encoded: String(TunnelNotifications.ntfyTitleHeader("隧道已断开")
+            .dropFirst("=?UTF-8?B?".count).dropLast("?=".count))), Data("隧道已断开".utf8))
     }
 
     func testDraftDeliveryAndSave() async throws {
@@ -88,7 +115,7 @@ final class TunnelNotificationTests: XCTestCase {
             XCTFail("Disabled channels sent a request")
             throw URLError(.badURL)
         }
-        XCTAssertEqual(TunnelNotifications.load(beside: config)?.requests(UUID(), .recovered).count, 0)
+        XCTAssertEqual(TunnelNotifications.load(beside: config)?.requests(tunnel(), .recovered).count, 0)
     }
 
     func testNodeCryptoVectors() throws {
@@ -113,7 +140,7 @@ final class TunnelNotificationTests: XCTestCase {
     func testDeviceAddressRouting() async throws {
         var settings = TunnelNotifications.Settings(barkURL: "https://example.invalid/proxy/device")
         settings.deviceKey = "device"
-        XCTAssertEqual(TunnelNotifications(settings: settings).requests(UUID(), .recovered).first?.url?.path, "/proxy/device")
+        XCTAssertEqual(TunnelNotifications(settings: settings).requests(tunnel(), .recovered).first?.url?.path, "/proxy/device")
         do {
             try await TunnelNotifications.testAndSave(.init(barkURL: "https://example.invalid/push"), beside: URL(fileURLWithPath: "/unused")) { _ in
                 XCTFail("Missing key reached transport")
@@ -136,7 +163,7 @@ final class TunnelNotificationTests: XCTestCase {
         settings.sound = "birdsong"
         settings.level = "timeSensitive"
         func barkBody() throws -> [String: String] {
-            let request = try XCTUnwrap(TunnelNotifications(settings: settings).requests(UUID(), .recovered).first)
+            let request = try XCTUnwrap(TunnelNotifications(settings: settings).requests(tunnel(), .recovered).first)
             XCTAssertEqual(request.url?.path, "/proxy/push")
             return try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.httpBody))
         }
@@ -152,11 +179,11 @@ final class TunnelNotificationTests: XCTestCase {
         XCTAssertEqual(encrypted["iv"]?.utf8.count, 16)
         XCTAssertNotEqual(try barkBody()["iv"], encrypted["iv"])
         settings.aesIV = "invalid"
-        XCTAssertEqual(TunnelNotifications(settings: settings).requests(UUID(), .recovered).map { $0.url?.path }, ["/topic"])
+        XCTAssertEqual(TunnelNotifications(settings: settings).requests(tunnel(), .recovered).map { $0.url?.path }, ["/topic"])
     }
 
     func testRejectsUnsafeEndpoints() {
         let settings = TunnelNotifications.Settings(barkURL: "http://example.invalid/key", ntfyURL: "https://user:pass@example.invalid/topic", ntfyToken: nil)
-        XCTAssertTrue(TunnelNotifications(settings: settings).requests(UUID(), .recovered).isEmpty)
+        XCTAssertTrue(TunnelNotifications(settings: settings).requests(tunnel(), .recovered).isEmpty)
     }
 }
