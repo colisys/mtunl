@@ -51,6 +51,21 @@ final class TunnelNotificationTests: XCTestCase {
         XCTAssertEqual(ssh.body, "地址：113.45.133.115\n用户：root\n端口：2222")
     }
 
+    func testRecoveredCopyReportsOutageDuration() {
+        let config = TunnelConfig(name: "报告生成服务器", kind: .dynamic, host: "[IP]",
+                                  user: "root", sshPort: 2222, listenPort: 2323)
+        let recovered = TunnelNotificationMessage(config, .recovered, outage: 134)
+        XCTAssertEqual(recovered.title, "隧道已恢复：报告生成服务器")
+        XCTAssertEqual(recovered.body, "地址：[IP]\n用户：root\n端口：2222\n断开时长：2 分 14 秒")
+        XCTAssertEqual(TunnelNotificationMessage(config, .disconnected, outage: 134).body,
+                       "地址：[IP]\n用户：root\n端口：2222")
+        XCTAssertEqual(TunnelNotificationMessage.duration(0.2), "1 秒")
+        XCTAssertEqual(TunnelNotificationMessage.duration(45), "45 秒")
+        XCTAssertEqual(TunnelNotificationMessage.duration(59.6), "1 分")
+        XCTAssertEqual(TunnelNotificationMessage.duration(3725), "1 小时 2 分")
+        XCTAssertEqual(TunnelNotificationMessage.duration(3600), "1 小时")
+    }
+
     func testNtfyTitleHeaderStaysASCII() {
         XCTAssertEqual(TunnelNotifications.ntfyTitleHeader("Tunnel down"), "Tunnel down")
         XCTAssertEqual(TunnelNotifications.ntfyTitleHeader("隧道已断开"),

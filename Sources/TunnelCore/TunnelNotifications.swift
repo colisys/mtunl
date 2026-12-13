@@ -25,12 +25,22 @@ public struct TunnelNotificationMessage: Equatable, Sendable {
         self.body = body
     }
 
-    public init(_ config: TunnelConfig, _ event: TunnelEvent) {
+    public init(_ config: TunnelConfig, _ event: TunnelEvent, outage: TimeInterval = 0) {
         let name = config.name.isEmpty ? "未命名隧道" : config.name
         title = "\(event.title)：\(name)"
-        body = config.notificationFields
-            .map { "\($0.0)：\($0.1)" }
-            .joined(separator: "\n")
+        var lines = config.notificationFields.map { "\($0.0)：\($0.1)" }
+        if event == .recovered, outage > 0 {
+            lines.append("断开时长：\(Self.duration(outage))")
+        }
+        body = lines.joined(separator: "\n")
+    }
+
+    static func duration(_ seconds: TimeInterval) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        let hours = total / 3600, minutes = total % 3600 / 60, remainder = total % 60
+        if hours > 0 { return minutes > 0 ? "\(hours) 小时 \(minutes) 分" : "\(hours) 小时" }
+        if minutes > 0 { return remainder > 0 ? "\(minutes) 分 \(remainder) 秒" : "\(minutes) 分" }
+        return "\(remainder) 秒"
     }
 }
 
@@ -216,8 +226,8 @@ public struct TunnelNotifications {
         return request
     }
 
-    func requests(_ config: TunnelConfig, _ event: TunnelEvent) -> [URLRequest] {
-        let message = TunnelNotificationMessage(config, event)
+    func requests(_ config: TunnelConfig, _ event: TunnelEvent, outage: TimeInterval = 0) -> [URLRequest] {
+        let message = TunnelNotificationMessage(config, event, outage: outage)
         return [try? barkRequest(message), try? ntfyRequest(message)].compactMap { $0 }
     }
 
@@ -327,8 +337,8 @@ public struct TunnelNotifications {
         return request
     }
 
-    public func send(_ config: TunnelConfig, _ event: TunnelEvent) {
-        for request in requests(config, event) {
+    public func send(_ config: TunnelConfig, _ event: TunnelEvent, outage: TimeInterval = 0) {
+        for request in requests(config, event, outage: outage) {
             Self.session.dataTask(with: request) { _, _, _ in }.resume()
         }
     }

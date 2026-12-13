@@ -62,7 +62,7 @@ func findConfig(_ target: String, in configs: [TunnelConfig]) -> TunnelConfig {
 func serve() -> Never {
     guard getuid() != 0, geteuid() != 0 else { fail("User daemon must not run as root") }
     let store = ConfigStore()
-    let supervisor = TunnelSupervisor(notify: { TunnelNotifications.load(beside: store.url)?.send($0, $1) })
+    let supervisor = TunnelSupervisor(notify: { TunnelNotifications.load(beside: store.url)?.send($0, $1, outage: $2) })
     let configs: [TunnelConfig]
     do { configs = try store.load() } catch { fail("读取配置失败：\(error.localizedDescription)") }
     supervisor.apply(configs)

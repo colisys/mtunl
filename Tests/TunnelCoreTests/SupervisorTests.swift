@@ -150,9 +150,9 @@ final class SupervisorTests: XCTestCase {
     }
 
     func testUnexpectedExitRecoversOnceAndStopIsSilent() throws {
-        var events: [TunnelEvent] = []
+        var events: [(TunnelEvent, TimeInterval)] = []
         let sup = TunnelSupervisor(backoff: Backoff(base: 0.02, cap: 0.02), stableAfter: 0.02,
-                                   portInUse: { _, _ in false }, notify: { _, event in events.append(event) }) { _ in
+                                   portInUse: { _, _ in false }, notify: { _, event, outage in events.append((event, outage)) }) { _ in
             ToolCommand(executable: "/bin/sleep", arguments: ["30"])
         }
         defer { sup.shutdown() }
@@ -162,9 +162,48 @@ final class SupervisorTests: XCTestCase {
         XCTAssertTrue(wait { sup.statuses().first?.state == .running })
         let pid = try XCTUnwrap(sup.statuses().first?.pid)
         XCTAssertEqual(kill(pid, SIGTERM), 0)
-        XCTAssertTrue(wait { sup.queue.sync { events.contains(.recovered) } })
+        XCTAssertTrue(wait { sup.queue.sync { events.contains { $0.0 == .recovered } } })
         sup.shutdown()
-        XCTAssertEqual(sup.queue.sync { events }, [.disconnected, .recovered])
+        let recorded = sup.queue.sync { events }
+        XCTAssertEqual(recorded.map(\.0), [.disconnected, .recovered])
+        XCTAssertEqual(recorded.first?.1, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(recorded.last?.1), 0)
+    }
+
+    func testRecoveryReportsRealOutageDuration() throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stored = false
+            var value: Bool {
+                get { lock.lock(); defer { lock.unlock() }; return stored }
+                set { lock.lock(); stored = newValue; lock.unlock() }
+            }
+        }
+        let blocked = Flag()
+        var messages: [TunnelNotificationMessage] = []
+        let sup = TunnelSupervisor(backoff: Backoff(base: 0.05, cap: 0.05), stableAfter: 0.02,
+                                   portInUse: { _, _ in blocked.value },
+                                   notify: { config, event, outage in
+            messages.append(TunnelNotificationMessage(config, event, outage: outage))
+        }) { _ in
+            ToolCommand(executable: "/bin/sleep", arguments: ["30"])
+        }
+        defer { sup.shutdown() }
+        let item = config("a")
+        sup.apply([item])
+        sup.start(item.id)
+        XCTAssertTrue(wait { sup.statuses().first?.state == .running })
+        blocked.value = true
+        XCTAssertEqual(kill(try XCTUnwrap(sup.statuses().first?.pid), SIGTERM), 0)
+        Thread.sleep(forTimeInterval: 1.5)
+        blocked.value = false
+        XCTAssertTrue(wait(8) { sup.statuses().first?.state == .running })
+        let bodies = sup.queue.sync { messages.map(\.body) }
+        XCTAssertEqual(bodies.count, 2)
+        let recovered = try XCTUnwrap(bodies.last)
+        XCTAssertTrue(recovered.hasPrefix("地址：h\n端口：22\n断开时长："), recovered)
+        let seconds = try XCTUnwrap(Int(recovered.split(separator: "：" ).last?.split(separator: " ").first ?? ""))
+        XCTAssertTrue((1...6).contains(seconds), recovered)
     }
 
     func testPortConflictWaitsWithoutLaunching() {

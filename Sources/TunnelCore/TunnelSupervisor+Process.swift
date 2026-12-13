@@ -19,6 +19,7 @@ extension TunnelSupervisor {
 
     func stopLocked(_ entry: Entry) {
         entry.outage = false
+        entry.outageStartedAt = nil
         if entry.state == .failed {
             entry.state = .stopped
             entry.message = nil
@@ -487,7 +488,8 @@ extension TunnelSupervisor {
         Self.finishStderr(entry)
         if entry.desired, !entry.stopping, entry.state == .running, !entry.outage {
             entry.outage = true
-            entry.notify(entry.config, .disconnected)
+            entry.outageStartedAt = Date()
+            entry.notify(entry.config, .disconnected, 0)
         }
         entry.errorPipe = nil
         entry.process = nil
