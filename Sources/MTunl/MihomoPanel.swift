@@ -9,7 +9,6 @@ struct MihomoPanel: View {
     @State private var rulesText: String
     @State private var mixedPort: String
     @State private var selectedTunnel: UUID?
-    @State private var expanded = false
 
     init(model: TunnelModel) {
         self.model = model
@@ -34,114 +33,109 @@ struct MihomoPanel: View {
         }
     }
 
+    private var status: MihomoStatus { model.mihomoStatus }
+    private var active: Bool { status.state == .running || status.state == .starting }
+    private var tint: Color {
+        switch status.state {
+        case .failed: return .red
+        case .starting: return .orange
+        case .running: return status.tunEnabled == true ? .green : .orange
+        case .stopped: return .secondary
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "network").font(.caption)
-                    Text("流量接管（Mihomo TUN）").font(.caption.weight(.medium))
-                    Spacer()
-                    Text(statusText).font(.caption2).foregroundStyle(model.mihomoStatus.state == .running && model.mihomoStatus.tunEnabled == true ? .green : .secondary)
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2)
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                StatusBadge(text: statusText, color: tint)
+                Spacer()
+                Button("重置授权") { model.send("mihomo-helper-reset") }.disabled(active)
+                Button(status.state == .running && status.tunEnabled == false ? "重新启动" : (active ? "停止" : "启动")) {
+                    model.toggleMihomo()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(status.state == .failed && selectedTunnel == nil)
+            }.padding(.horizontal, 22).padding(.vertical, 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let error = status.tunError { Notice(message: error, warning: true) }
+                    if status.tunEnabled != true, let message = status.message {
+                        if status.state == .failed { Notice(message: message) }
+                        else { Text(message).font(.callout).foregroundStyle(.secondary) }
+                    }
+                    kernel
+                    routing
+                }.padding(.horizontal, 22).padding(.bottom, 20).padding(.top, 3)
+            }
+        }
+        .onChange(of: path) { _ in save() }
+        .onChange(of: mirror) { _ in save() }
+        .onChange(of: rulesText) { _ in save() }
+        .onChange(of: mixedPort) { _ in save() }
+        .onChange(of: selectedTunnel) { _ in save() }
+    }
+
+    private var kernel: some View {
+        SettingsCard(title: "内核与网络", icon: "cpu") {
+            FieldRow(label: "内核路径") {
+                HStack {
+                    TextField("留空使用缓存内核", text: $path)
+                    Button("选择…") { chooseBinary() }
                 }
             }
-            .buttonStyle(.plain)
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 6) {
-
-                    HStack(spacing: 6) {
-                        TextField("内核路径覆盖（留空使用缓存）", text: $path)
-                            .textFieldStyle(.roundedBorder)
-                        Button("选择…") { chooseBinary() }
-                            .controlSize(.small)
-                            .foregroundStyle(.white)
-                    }
-                    .controlSize(.small)
-
-                    TextField("可选 HTTPS 镜像前缀", text: $mirror)
-                        .textFieldStyle(.roundedBorder).controlSize(.small)
-
-                    if let version = model.mihomoStatus.actualVersion {
-                        Text("运行内核版本：\(version)").font(.caption2)
-                    }
-                    if let error = model.mihomoStatus.versionError {
-                        Text(error).font(.caption2).foregroundStyle(.secondary)
-                    }
-                    if let kernel = model.mihomoStatus.cachedKernel {
-                        Text("缓存 release tag：\(kernel.version)")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Picker("SSH SOCKS 出口", selection: $selectedTunnel) {
-                        Text("选择动态隧道").tag(UUID?.none)
-                        ForEach(dynamicTunnels) { tunnel in
-                            Text(tunnel.name).tag(UUID?.some(tunnel.id))
-                        }
-                    }
-                    .labelsHidden().controlSize(.small)
-                    Text("Mihomo 规则（每行一条，不写出口策略）").font(.caption2).foregroundStyle(.secondary)
-                    TextEditor(text: $rulesText)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(height: 76)
-                        .overlay(alignment: .topLeading) {
-                            if rulesText.isEmpty {
-                                Text("DOMAIN-SUFFIX,example.com\nGEOSITE,geolocation-!cn\nIP-CIDR,10.0.0.0/8")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.horizontal, 5).padding(.vertical, 7)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(.quaternary))
-                    Text("匹配规则自动走所选 SSH 出口；未匹配流量直连。")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    HStack(spacing: 6) {
-                        Text("混合端口").font(.caption2).foregroundStyle(.secondary)
-                        TextField("17890", text: $mixedPort).textFieldStyle(.roundedBorder).frame(width: 64)
-                        Spacer()
-                        if path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button(model.mihomoStatus.downloadButtonTitle) { model.downloadMihomo() }
-                                .disabled(model.mihomoStatus.downloadInProgress == true)
-                                .controlSize(.small)
-                                .foregroundStyle(.white)
-                                .fixedSize()
-                        }
-                        Button { 
-                            model.toggleMihomo()
-                        } label: {
-                            Text(model.mihomoStatus.state == .running && model.mihomoStatus.tunEnabled == false ? "重新启动" : (model.mihomoStatus.state == .running || model.mihomoStatus.state == .starting ? "停止" : "启动"))
-                                .frame(minWidth: 34)
-                        }
-                        .controlSize(.small)
-                        .foregroundStyle(.white)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .disabled(model.mihomoStatus.state == .failed && selectedTunnel == nil)
-                    }
-                    Button("重置授权") { model.send("mihomo-helper-reset") }
-                        .controlSize(.small)
-                        .foregroundStyle(.white)
-                        .disabled(model.mihomoStatus.state == .running || model.mihomoStatus.state == .starting)
-
-                    if let message = model.mihomoStatus.downloadMessage {
-                        Text(message).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
-                    }
-                    if let error = model.mihomoStatus.tunError {
-                        Text(error).font(.caption2).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if model.mihomoStatus.tunEnabled != true,
-                       let message = model.mihomoStatus.message {
-                        Text(message).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            FieldRow(label: "镜像前缀") {
+                TextField("HTTPS 地址（可选）", text: $mirror)
+            }
+            FieldRow(label: "混合端口") {
+                HStack {
+                    TextField("17890", text: $mixedPort).frame(width: 86)
+                    Spacer()
+                    if path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(status.downloadButtonTitle) { model.downloadMihomo() }
+                            .disabled(status.downloadInProgress == true)
                     }
                 }
-                .padding(.leading, 16)
-                .onChange(of: path) { _ in save() }
-                .onChange(of: mirror) { _ in save() }
-                .onChange(of: rulesText) { _ in save() }
-                .onChange(of: mixedPort) { _ in save() }
-                .onChange(of: selectedTunnel) { _ in save() }
+            }
+            if status.actualVersion != nil || status.cachedKernel != nil {
+                FieldRow(label: "内核版本") {
+                    if let version = status.actualVersion { Text("运行中 · \(version)") }
+                    if let kernel = status.cachedKernel { Text("缓存 · \(kernel.version)").foregroundStyle(.secondary) }
+                }.font(.callout)
+            }
+            if let error = status.versionError { Notice(message: error, warning: true) }
+            if let message = status.downloadMessage {
+                Label(message, systemImage: "arrow.down.circle").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var routing: some View {
+        SettingsCard(title: "SSH 出口与规则", icon: "point.3.connected.trianglepath.dotted") {
+            FieldRow(label: "SOCKS 出口") {
+                Picker("SSH SOCKS 出口", selection: $selectedTunnel) {
+                    Text("选择动态隧道").tag(UUID?.none)
+                    ForEach(dynamicTunnels) { tunnel in
+                        Text(tunnel.name).tag(UUID?.some(tunnel.id))
+                    }
+                }.labelsHidden()
+            }
+            FieldRow(label: "匹配规则") {
+                TextEditor(text: $rulesText)
+                    .font(.system(.callout, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(6).frame(height: 106)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(alignment: .topLeading) {
+                        if rulesText.isEmpty {
+                            Text("DOMAIN-SUFFIX,example.com\nGEOSITE,geolocation-!cn")
+                                .font(.system(.callout, design: .monospaced)).foregroundStyle(.tertiary)
+                                .padding(10).allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                    .accessibilityLabel("匹配规则")
+                Text("每行一条，不写出口策略。匹配时走 SSH 出口，其余流量直连。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }

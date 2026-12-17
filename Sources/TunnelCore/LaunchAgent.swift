@@ -5,6 +5,8 @@ import Darwin
 /// Starts MTunl.app which will launch the daemon via ensureDaemon().
 public enum LaunchAgent {
     public static let label = "local.mtunl.daemon"
+    /// Passed by the login LaunchAgent so startup stays in the menu bar.
+    public static let backgroundArgument = "--background"
 
     public static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -25,11 +27,27 @@ public enum LaunchAgent {
         }
         let dictionary: [String: Any] = [
             "Label": label,
-            "ProgramArguments": ["/usr/bin/open", "-a", appPath],
+            "ProgramArguments": ["/usr/bin/open", "-g", "-a", appPath, "--args", backgroundArgument],
             "RunAtLoad": true,
             "ProcessType": "Interactive",
         ]
         return try PropertyListSerialization.data(fromPropertyList: dictionary, format: .xml, options: 0)
+    }
+
+    /// True only on the first manually launched run. Login autostart and later
+    /// manual starts stay in the menu bar until the user opens the control center.
+    public static func shouldShowControl(arguments: [String], hasShown: Bool) -> Bool {
+        !arguments.contains(backgroundArgument) && !hasShown
+    }
+
+    /// Rewrites an existing login agent plist with the current arguments without
+    /// reloading launchd, so a running app is not spawned a second time.
+    public static func migrateLegacyLogin(executable: String) throws {
+        guard isInstalled else { return }
+        let existing = try Data(contentsOf: plistURL)
+        let updated = try plist(executable: executable)
+        guard existing != updated else { return }
+        try updated.write(to: plistURL, options: .atomic)
     }
 
     public static var isInstalled: Bool {

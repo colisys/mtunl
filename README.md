@@ -21,7 +21,8 @@ macOS 菜单栏 SSH 隧道管理工具。只包装系统 `/usr/bin/ssh`（以及
 - 隧道配置保存在 `~/Library/Application Support/MTunl/tunnels.json`（权限 600）。私钥只存路径。
 - 断线自动重连（1、2、4… 秒，最长 30 秒）；本地端口被占用时显示原因并重试。
 - 守护进程 `mtunlctl serve` 独立于菜单栏界面运行，关闭界面不会断开隧道。
-- 可选登录自启（用户级 LaunchAgent）。
+- 菜单栏是快速连接面板（启停隧道、打开控制中心）；控制中心窗口统一管理隧道新建／编辑／删除、Mihomo TUN、通知设置、登录自启与退出。
+- 控制中心窗口首次手动启动时自动打开，之后（以及登录自启）只在菜单栏显示，可随时从快速连接面板打开。
 
 ## 认证与安全
 
@@ -102,7 +103,7 @@ MTunl（包括 `MTunl`、`mtunlctl`、`mtunl-helper` 及 `TunnelCore`）采用 *
 - `Sources/mtunlctl`：CLI 与用户守护进程入口。
 - `Sources/mtunl-helper`：特权 helper 入口，构建脚本会一起打包 / 签名。
 - `Sources/mtunl-ssh-bridge`：非特权 PTY 桥，处理 SSH 认证与主机指纹确认；需与 app、daemon 一起更新。
-- `Sources/MTunl`：菜单栏界面。
+- `Sources/MTunl`：菜单栏快速连接面板和控制中心；界面视觉参数与功能设计规范见 [DESIGN.md](DESIGN.md)。
 - `Tests/TunnelCoreTests`：用 `sleep` / `false` 代替 ssh 测试监督逻辑，不建立真实连接。
 
 ```sh
@@ -112,7 +113,7 @@ python3 scripts/test-ssh-bridge.py
 
 ## Bark / ntfy 隧道通知（可选）
 
-在菜单栏打开 **通知设置…**，填写 Bark 设备地址或 ntfy 主题地址，然后保存。清空服务地址（及对应令牌）即可关闭该服务。保存前会向所有已启用的服务发送测试通知；失败时保留原配置。地址可见，密钥和令牌隐藏，但配置文件是明文，仅限当前用户读写。也可以手动配置：
+在菜单栏打开 **控制中心 → 通知设置**，填写 Bark 设备地址或 ntfy 主题地址，然后保存。清空服务地址（及对应令牌）即可关闭该服务。保存前会向所有已启用的服务发送测试通知；失败时保留原配置。地址可见，密钥和令牌隐藏，但配置文件是明文，仅限当前用户读写。也可以手动配置：
 
 用户守护进程在每次通知事件时读取 `~/Library/Application Support/MTunl/notifications.json`，不依赖 launchd 的环境变量。先以当前用户、`umask 077` 创建该文件，并确认权限为 `600`。示例（可只保留一个服务；ntfy 令牌可省略）：
 

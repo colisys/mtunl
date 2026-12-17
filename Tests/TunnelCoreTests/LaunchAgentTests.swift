@@ -8,12 +8,18 @@ final class LaunchAgentTests: XCTestCase {
             PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         XCTAssertEqual(dictionary["Label"] as? String, LaunchAgent.label)
         XCTAssertEqual(dictionary["ProgramArguments"] as? [String],
-                       ["/usr/bin/open", "-a", "/Applications/MTunl.app"])
+                       ["/usr/bin/open", "-g", "-a", "/Applications/MTunl.app", "--args", LaunchAgent.backgroundArgument])
         XCTAssertEqual(dictionary["RunAtLoad"] as? Bool, true)
         XCTAssertEqual(dictionary["ProcessType"] as? String, "Interactive")
         // Should not have KeepAlive, StandardOutPath, etc. since it launches the app, not the daemon
         XCTAssertNil(dictionary["KeepAlive"])
         XCTAssertNil(dictionary["StandardOutPath"])
+    }
+
+    func testShouldShowControlOnlyOnFirstManualLaunch() {
+        XCTAssertFalse(LaunchAgent.shouldShowControl(arguments: ["MTunl", "--background"], hasShown: false))
+        XCTAssertFalse(LaunchAgent.shouldShowControl(arguments: ["MTunl"], hasShown: true))
+        XCTAssertTrue(LaunchAgent.shouldShowControl(arguments: ["MTunl"], hasShown: false))
     }
 
     func testInstallRejectsRelativeExecutable() {

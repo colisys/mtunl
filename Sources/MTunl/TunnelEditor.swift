@@ -6,6 +6,7 @@ import TunnelCore
 struct TunnelEditor: View {
     let isNew: Bool
     let hasP2PKey: Bool
+    let operationError: String?
     let save: (TunnelConfig, String?) -> Void
     let cancel: () -> Void
 
@@ -22,7 +23,8 @@ struct TunnelEditor: View {
     @State private var p2pKey: String
     @State private var error: String?
 
-    init(initial: TunnelConfig, isNew: Bool, hasP2PKey: Bool = false, save: @escaping (TunnelConfig, String?) -> Void, cancel: @escaping () -> Void) {
+    init(initial: TunnelConfig, isNew: Bool, hasP2PKey: Bool = false, operationError: String? = nil, save: @escaping (TunnelConfig, String?) -> Void, cancel: @escaping () -> Void) {
+        self.operationError = operationError
         self.isNew = isNew
         self.hasP2PKey = hasP2PKey
         self.save = save
@@ -66,136 +68,131 @@ struct TunnelEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(isNew ? "新建隧道" : "编辑隧道").font(.headline)
-            TextField("名称", text: $config.name).textFieldStyle(.roundedBorder).controlSize(.small)
-            Picker("类型", selection: $config.kind) {
-                ForEach(TunnelKind.allCases, id: \.self) { Text($0.title).tag($0) }
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                config.kindTile
+                Heading(title: isNew ? "新建隧道" : "编辑隧道", detail: config.kind.directionDescription, prominent: true)
+            }.padding(.horizontal, 22).padding(.vertical, 16)
+            Divider()
+            ScrollView {
+                VStack(spacing: 14) {
+                    SettingsCard(title: "基本信息", icon: "slider.horizontal.3") {
+                        FieldRow(label: "名称") { TextField("隧道名称（必填）", text: $config.name) }
+                        FieldRow(label: "类型") {
+                            Picker("类型", selection: $config.kind) {
+                                ForEach(TunnelKind.allCases, id: \.self) { Text($0.title).tag($0) }
+                            }.labelsHidden()
+                        }
+                    }
+                    if config.kind.usesSSH { sshFields }
+                    if config.kind == .p2p { roomFields }
+                    endpoints
+                    if let preview {
+                        DisclosureGroup("命令预览") {
+                            ScrollView {
+                                Text(preview).font(.system(.callout, design: .monospaced))
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true).padding(10)
+                            }.frame(height: 88)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                        }.cardSurface(inset: 12)
+                    }
+                }.padding(18)
             }
-            .controlSize(.small)
-            Text(config.kind.directionDescription)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if config.kind.usesSSH {
-                TextField("SSH 主机或 ~/.ssh/config 别名", text: $config.host)
-                    .textFieldStyle(.roundedBorder).controlSize(.small)
-                HStack(spacing: 6) {
-                    TextField("用户（可选）", text: $user).textFieldStyle(.roundedBorder)
-                    TextField("端口", text: $sshPort).textFieldStyle(.roundedBorder).frame(width: 64)
+            Divider()
+            VStack(spacing: 10) {
+                if let message = error ?? operationError { Notice(message: message).lineLimit(4) }
+                HStack {
+                    if config.kind != .p2p {
+                        Toggle("守护进程启动时自动开启", isOn: $config.autoStart).toggleStyle(.checkbox)
+                    }
+                    Spacer()
+                    Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+                    Button("保存") { commit() }.keyboardShortcut(.defaultAction)
                 }
-                .controlSize(.small)
-                
+            }.padding(.horizontal, 20).padding(.vertical, 14)
+        }
+        .frame(width: 630, height: 620)
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var sshFields: some View {
+        SettingsCard(title: "SSH 连接", icon: "terminal") {
+            FieldRow(label: "主机") {
+                HStack {
+                    TextField("SSH 主机或 ~/.ssh/config 别名", text: $config.host)
+                    TextField("端口", text: $sshPort).frame(width: 76)
+                }
+            }
+            FieldRow(label: "用户") { TextField("用户名（可选）", text: $user) }
+            FieldRow(label: "认证方式") {
                 Picker("认证方式", selection: $config.sshAuthMethod) {
                     ForEach(SSHAuthMethod.allCases, id: \.self) { method in
                         Text(method == .password ? "密钥优先 + 密码回退" : "Agent / 密钥").tag(method)
                     }
+                }.labelsHidden().pickerStyle(.segmented)
+                if config.sshAuthMethod != .privateKey {
+                    hint("沿用 SSH config，密钥或 Agent 失败且目标支持密码时才询问。跳板仅用密钥或 Agent。首次连接请先在终端核验主机指纹。")
                 }
-                .controlSize(.small)
-                .pickerStyle(.segmented)
-                
-                if config.sshAuthMethod == .privateKey {
-                    TextField("私钥路径（可选）", text: $identity)
-                        .textFieldStyle(.roundedBorder).controlSize(.small)
-                    Text("若私钥已加密，请提前运行 ssh-add 添加到 SSH agent")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("沿用 SSH config 与跳板配置。先尝试密钥/agent，失败且目标支持密码时才询问；跳板仅用密钥/agent。首次连接请先在终端核验主机指纹。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                
-                TextField("跳板机（可选，如 user@bastion）", text: $jump)
-                    .textFieldStyle(.roundedBorder).controlSize(.small)
             }
+            if config.sshAuthMethod == .privateKey {
+                FieldRow(label: "私钥路径") {
+                    TextField("私钥文件路径（可选）", text: $identity)
+                    hint("若私钥已加密，请提前运行 ssh-add 添加到 SSH Agent。")
+                }
+            }
+            FieldRow(label: "跳板机") { TextField("user@bastion（可选）", text: $jump) }
+        }
+    }
 
-            if config.kind == .p2p {
+    private var roomFields: some View {
+        SettingsCard(title: "P2P 房间", icon: "person.2") {
+            FieldRow(label: "角色") {
                 Picker("角色", selection: $config.p2pRole) {
-                    ForEach(P2PRole.allCases, id: \.self) { role in
-                        Text(role.rawValue).tag(role)
-                    }
-                }
-                .controlSize(.small)
-                .pickerStyle(.segmented)
-                Toggle("尝试 IPv4/IPv6 打洞直连", isOn: $config.p2pIPv6Direct)
-                    .toggleStyle(.checkbox).controlSize(.small)
-                Text("优先尝试 IPv4 UDP 打洞和 TCP/NAT 直连；不通时尝试 IPv6；都失败才使用 SSH 中继。只有双方都开启时才交换公网地址或端口候选。")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                SecureField(hasP2PKey ? "预共享密钥（留空继续使用）" : "预共享密钥（房主和加入者必须相同）", text: $p2pKey)
-                    .textFieldStyle(.roundedBorder).controlSize(.small)
-                Text(hasP2PKey ? "已在本次应用进程中保存密钥；留空表示继续使用，无需重新输入。" : "密钥仅保存在本次应用进程内存，不写入配置文件或命令行；关闭应用后需要重新输入。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 6) {
-                    TextField("我的虚拟 IP", text: $p2pVirtualIP)
-                        .textFieldStyle(.roundedBorder)
-                    if config.p2pRole == .peer {
-                        TextField("房主 IP", text: $p2pMasterIP)
-                            .textFieldStyle(.roundedBorder)
-                    } else {
-                        TextField("加入者 IP/CIDR（逗号分隔）", text: $p2pPeerIP)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                }
-                .controlSize(.small)
-                Text("服务器通常只兜底流量，不安装 MTunl 服务端软件。房主可填加入者 IP 或 CIDR（逗号分隔），加入者只填房主虚拟 IP。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    ForEach(P2PRole.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented)
             }
-
-            HStack(spacing: 6) {
-                TextField("\(listenLabel)地址", text: $config.bindAddress).textFieldStyle(.roundedBorder)
-                TextField("端口", text: $listenPort).textFieldStyle(.roundedBorder).frame(width: 64)
+            FieldRow(label: "预共享密钥") {
+                SecureField(hasP2PKey ? "留空继续使用" : "房主和加入者必须相同", text: $p2pKey)
+                hint(hasP2PKey ? "本次已保存密钥，留空即可继续使用。" : "密钥仅保存在应用内存，不写入配置文件或命令行。退出应用后需重新输入。")
             }
-            .controlSize(.small)
+            FieldRow(label: "我的虚拟 IP") { TextField("虚拟 IP", text: $p2pVirtualIP) }
+            if config.p2pRole == .peer {
+                FieldRow(label: "房主 IP") { TextField("房主虚拟 IP", text: $p2pMasterIP) }
+            } else {
+                FieldRow(label: "加入者") { TextField("加入者 IP 或 CIDR，逗号分隔", text: $p2pPeerIP) }
+            }
+            FieldRow(label: "直连策略") {
+                Toggle("尝试 IPv4/IPv6 打洞直连", isOn: $config.p2pIPv6Direct).toggleStyle(.checkbox)
+                hint("双方开启后才交换公网地址或端口候选。优先尝试 IPv4 UDP 打洞和 TCP/NAT 直连，再尝试 IPv6，失败后使用 SSH 中继。服务器无需安装 MTunl。")
+            }
+        }
+    }
 
+    private var endpoints: some View {
+        SettingsCard(title: listenLabel, icon: "network") {
+            FieldRow(label: "监听地址") {
+                HStack {
+                    TextField("监听地址", text: $config.bindAddress)
+                    TextField("端口", text: $listenPort).frame(width: 76).accessibilityLabel("监听端口")
+                }
+            }
             if config.kind == .p2p {
-                TextField("服务器中继端口", text: $targetPort)
-                    .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 128)
+                FieldRow(label: "中继端口") { TextField("服务器中继端口", text: $targetPort) }
             }
-
             if config.kind.needsTarget {
-                HStack(spacing: 6) {
-                    TextField(targetPlaceholder, text: $config.targetHost)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("端口", text: $targetPort).textFieldStyle(.roundedBorder).frame(width: 64)
+                FieldRow(label: "目标地址") {
+                    HStack {
+                        TextField(targetPlaceholder, text: $config.targetHost)
+                        TextField("端口", text: $targetPort).frame(width: 76).accessibilityLabel("目标端口")
+                    }
                 }
-                .controlSize(.small)
             }
-
-            if config.kind != .p2p {
-                Toggle("守护进程启动时自动开启", isOn: $config.autoStart)
-                    .toggleStyle(.checkbox).controlSize(.small)
-            }
-
             if config.exposesToNetwork {
-                Label("非回环地址会让局域网其他设备访问这个端口", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2).foregroundStyle(.orange)
-            }
-            if let preview {
-                Text(preview)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let error {
-                Text(error).font(.caption).foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Spacer()
-                Button("取消", action: cancel)
-                    .controlSize(.small)
-                    .foregroundStyle(.white)
-                Button("保存") { commit() }
-                    .controlSize(.small)
-                    .foregroundStyle(.white)
-                    .keyboardShortcut(.defaultAction)
+                Notice(message: "非回环地址会让局域网其他设备访问这个端口", warning: true)
             }
         }
     }
